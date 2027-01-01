@@ -20,7 +20,7 @@
 // logs — the same query class the live board runs), then pure CPU over data
 // already in memory; every settled day comes from that single load. Cached via
 // unstable_cache for 6 hours — box scores land once nightly, so this computes
-// ~4×/day/sport regardless of page traffic (the 15-min board ISR and the
+// ~4×/day/sport regardless of page traffic (the board rebuilds and the
 // accuracy page both reuse the same cache entry). Keep this module OUT of the
 // ingest import graph: it imports next/cache, which the plain-tsx ingest CLI
 // must never load (players.ts stays clean).

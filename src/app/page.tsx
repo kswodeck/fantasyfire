@@ -2,13 +2,15 @@ import Link from '@/components/AppLink';
 import { FlameMark } from '@/components/FlameMark';
 import { HomeTopLeans, type HomeCard } from '@/components/HomeTopLeans';
 import { getBoard, getSourcedBoards, getTonightSlate, hasUpcomingGames } from '@/lib/server/players';
+import { orRetrySoon, tagBoard } from '@/lib/server/boardTag';
 import { getAvailableSources, providedLinesEnabled } from '@/lib/server/providedLines';
 import { SITE } from '@/lib/site';
 import { SPORT_LIST, SPORTS, type Sport } from '@/lib/sports';
 import { selectHomeCards } from '@/lib/homeCards';
 import type { BoardRow, TonightGame } from '@/lib/types';
 
-export const revalidate = 900; // 15 min — matches the lines ingest cadence, bounding board↔player-page score skew to one cycle
+// Rebuilt when any sport's lines change (see tagBoard); 6h is only the fallback.
+export const revalidate = 21600;
 
 function slateTeams(games: TonightGame[]): Set<string> {
   return new Set(
@@ -25,12 +27,11 @@ async function loadSport(sport: Sport): Promise<{
 }> {
   // A taste of each book's top reads, switched by the page-wide site source selector
   // (our median line only when no book lines are ingested). The teaser shows PLAYERS
-  // ON THE CURRENT SLATE — filtered server-side against the slate, since the card has
-  // no toggle. We pull deeper than the rows we show so the filter still yields a full
-  // teaser.
+  // ON THE CURRENT SLATE: only the slate's rosters are loaded and ranked, since the
+  // card has no toggle.
   const [sources, slate] = await Promise.all([
-    getAvailableSources(sport).catch(() => [] as string[]),
-    getTonightSlate(sport).catch(() => ({ date: null, games: [] as TonightGame[] })),
+    getAvailableSources(sport),
+    orRetrySoon(getTonightSlate(sport), { date: null, games: [] }),
   ]);
   // Use getTonightSlate's OWN slate window — 1 day for daily leagues, 7 for the
   // weekly ones (NFL/MLS/CFB; see slateWindowDays) — exactly as the /board Heat
@@ -46,35 +47,26 @@ async function loadSport(sport: Sport): Promise<{
   // pure noise (same filter as the per-game page).
   const isRead = (r: BoardRow) =>
     r.fireScore.tier !== 'Pass' && r.fireScore.tier !== 'No lean';
-  const onSlate = (rows: BoardRow[]): BoardRow[] =>
-    teams.size === 0
-      ? rows.filter(isRead).slice(0, TEASER_ROWS)
-      : rows
-          .filter(
-            (r) =>
-              isRead(r) && r.player.teamAbbreviation && teams.has(r.player.teamAbbreviation),
-          )
-          .slice(0, TEASER_ROWS);
-  // Only 4 rows are shown per card (after the today's-slate filter), so scan a
-  // smaller pool than the board default (120) — a big egress cut on the home path
-  // (every active sport, every 15-min regen) with ample headroom to still fill 4.
+  const teaser = (rows: BoardRow[]): BoardRow[] => rows.filter(isRead).slice(0, TEASER_ROWS);
+  // A slate whose teams have no abbreviations can't be filtered: show the whole league.
+  const onSlate = { limit: 24, teams: teams.size > 0 ? [...teams] : undefined };
   if (sources.length > 0) {
-    const boards = await getSourcedBoards(sport, sources, {
-      limit: 24,
-      scan: 60,
-      standardOnly: true,
-    }).catch(() => ({}) as Record<string, BoardRow[]>);
+    const boards = await orRetrySoon(
+      getSourcedBoards(sport, sources, { ...onSlate, standardOnly: true }),
+      {},
+    );
     const boardsBySource: Record<string, BoardRow[]> = {};
-    for (const [s, rows] of Object.entries(boards)) boardsBySource[s] = onSlate(rows);
+    for (const [s, rows] of Object.entries(boards)) boardsBySource[s] = teaser(rows);
     return { boardsBySource, medianLeans: [] };
   }
-  const medianLeans = onSlate(
-    await getBoard(sport, { limit: 24, scan: 60 }).catch(() => [] as BoardRow[]),
+  const medianLeans = teaser(
+    await orRetrySoon(getBoard(sport, { ...onSlate, scan: 60 }), []),
   );
   return { boardsBySource: {}, medianLeans };
 }
 
 export default async function Home() {
+  await tagBoard('all');
   // Surface every sport that has a current slate — the SAME set the /board Heat
   // Check shows (in-season, games in its slate window). off-season sports have
   // nothing actionable. hasUpcomingGames is the cheap first gate; loadSport then
@@ -82,7 +74,7 @@ export default async function Home() {
   // DB unavailable → no sports (the no-slate empty state), never a 500.
   const activeSports = (
     await Promise.all(
-      SPORT_LIST.map(async (s) => ((await hasUpcomingGames(s).catch(() => false)) ? s : null)),
+      SPORT_LIST.map(async (s) => ((await orRetrySoon(hasUpcomingGames(s), false)) ? s : null)),
     )
   ).filter((s): s is Sport => s !== null);
 

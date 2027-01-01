@@ -1,13 +1,18 @@
 // @vitest-environment jsdom
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 
 // Vitest runs without injected globals, so RTL can't auto-register its cleanup.
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  vi.unstubAllGlobals();
+  localStorage.clear();
+});
 import { AllBoardExplorer } from './AllBoardExplorer';
 import { SelectedSlateProvider } from './SelectedSlateProvider';
 import { SelectedSourceProvider } from './SelectedSourceProvider';
+import { shipOneBook } from '@/lib/bookBoard';
 import { FIREFACTOR_TIER_CUTOFFS } from '@/lib/stats';
 import type { BoardRow } from '@/lib/types';
 
@@ -59,7 +64,16 @@ function makeRow(rank: number, fullName: string, score: number): BoardRow {
 const allPasses = [makeRow(1, 'Floor One', 8), makeRow(2, 'Floor Two', 4)];
 const realReads = [makeRow(1, 'Real Read', 62)];
 
-function renderBoard(props: Partial<Parameters<typeof AllBoardExplorer>[0]> = {}) {
+/** Renders what the page would ship for these per-book boards. */
+function renderBoard({
+  boardsBySource = {},
+  sources = [],
+  medianRows = [],
+}: {
+  boardsBySource?: Record<string, BoardRow[]>;
+  sources?: string[];
+  medianRows?: BoardRow[];
+} = {}) {
   // Board rows re-score their rung on demand (BoardRowCard/useQuery); retries off so
   // a test never waits on a fetch it doesn't care about.
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
@@ -67,13 +81,7 @@ function renderBoard(props: Partial<Parameters<typeof AllBoardExplorer>[0]> = {}
     <QueryClientProvider client={client}>
       <SelectedSourceProvider>
         <SelectedSlateProvider>
-          <AllBoardExplorer
-            boardsBySource={{}}
-            sources={[]}
-            defaultSource="prizepicks"
-            medianRows={[]}
-            {...props}
-          />
+          <AllBoardExplorer board={shipOneBook(boardsBySource, sources, medianRows, 1234)} />
         </SelectedSlateProvider>
       </SelectedSourceProvider>
     </QueryClientProvider>,
@@ -137,5 +145,62 @@ describe('AllBoardExplorer book selection', () => {
       target: { value: 'zzz' },
     });
     expect(screen.getByRole('status')).toHaveTextContent(/match these filters/i);
+  });
+});
+
+describe('AllBoardExplorer loading another book', () => {
+  const books = {
+    boardsBySource: {
+      prizepicks: realReads,
+      fanduel: [makeRow(1, 'Fanduel Read', 70)],
+    },
+    sources: ['prizepicks', 'fanduel'],
+  };
+  const pickFanduel = () =>
+    fireEvent.change(screen.getByRole('combobox', { name: /lines from/i }), {
+      target: { value: 'fanduel' },
+    });
+
+  it('asks for a book only when it is picked, then keeps it', async () => {
+    const fetchMock = vi.fn(async () => Response.json({ rows: books.boardsBySource.fanduel }));
+    vi.stubGlobal('fetch', fetchMock);
+    renderBoard(books);
+    expect(screen.getByText('Real Read')).toBeInTheDocument();
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    pickFanduel();
+    // The old book's rows must not sit under the new book's name while it loads.
+    expect(screen.queryByText('Real Read')).not.toBeInTheDocument();
+    expect(screen.getByRole('status')).toHaveTextContent('Loading FanDuel lines');
+    expect(await screen.findByText('Fanduel Read')).toBeInTheDocument();
+    expect(fetchMock).toHaveBeenCalledExactlyOnceWith('/api/board/all/fanduel?v=1234', expect.anything());
+
+    fireEvent.change(screen.getByRole('combobox', { name: /lines from/i }), {
+      target: { value: 'prizepicks' },
+    });
+    expect(screen.getByText('Real Read')).toBeInTheDocument();
+    pickFanduel();
+    expect(screen.getByText('Fanduel Read')).toBeInTheDocument();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('opens on the book saved from an earlier visit', async () => {
+    localStorage.setItem('ff:lineSource', 'fanduel');
+    vi.stubGlobal('fetch', vi.fn(async () => Response.json({ rows: books.boardsBySource.fanduel })));
+    renderBoard(books);
+    expect(await screen.findByText('Fanduel Read')).toBeInTheDocument();
+  });
+
+  it('says so when the book does not load, and tries again on request', async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(new Response('nope', { status: 503 }))
+      .mockResolvedValueOnce(Response.json({ rows: books.boardsBySource.fanduel }));
+    vi.stubGlobal('fetch', fetchMock);
+    renderBoard(books);
+    pickFanduel();
+    expect(await screen.findByRole('alert')).toHaveTextContent(/FanDuel lines didn.t load/);
+    fireEvent.click(screen.getByRole('button', { name: 'Try again' }));
+    expect(await screen.findByText('Fanduel Read')).toBeInTheDocument();
   });
 });

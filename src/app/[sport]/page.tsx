@@ -12,14 +12,19 @@ import {
   getTonightSlate,
   hasUpcomingGames,
 } from '@/lib/server/players';
+import { BOARD_DEPTH } from '@/lib/server/allSports';
+import { orRetrySoon, tagBoard } from '@/lib/server/boardTag';
 import { getAvailableSources } from '@/lib/server/providedLines';
+import { shipOneBook } from '@/lib/bookBoard';
 import { DEFAULT_PROVIDED_SOURCE } from '@/lib/providedSources';
 import { isOverOnly } from '@/lib/payoutVariant';
 import { SPORT_LIST, SPORTS, isSport, type Sport } from '@/lib/sports';
 import type { BoardRow, InjuryReportRow, TonightGame, TrendRow } from '@/lib/types';
 import { OffSeasonFallback } from '@/components/OffSeasonFallback';
 
-export const revalidate = 900; // 15 min — matches the lines ingest cadence, bounding board↔player-page score skew to one cycle
+// Rebuilt when this sport's lines, injuries or stats change (see tagBoard); 6h is only
+// the fallback.
+export const revalidate = 21600;
 export const dynamicParams = false;
 
 export function generateStaticParams() {
@@ -52,71 +57,63 @@ export default async function SportHome({ params }: PageProps) {
   const { sport: raw } = await params;
   if (!isSport(raw)) notFound();
   const sport: Sport = raw;
+  await tagBoard(sport);
   const cfg = SPORTS[sport];
   // NFL plays weekly, so "today's slate" is framed as the week.
   const slateWord = sport === 'nfl' || sport === 'mls' || sport === 'cfb' ? 'This week' : 'Today';
 
   // Off-season (no scheduled games) → the auto board's "current" reads are stale,
   // so we show a season-leaders fallback instead. Default to in-season on error.
-  const upcoming = await hasUpcomingGames(sport).catch(() => true);
+  const upcoming = await orRetrySoon(hasUpcomingGames(sport), true);
 
   // Real book lines available for this sport (PrizePicks, Underdog, …). Empty when
   // the feature is off / nothing's ingested — then we fall back to our median line.
-  const sources = upcoming
-    ? await getAvailableSources(sport).catch((): string[] => [])
-    : [];
+  const sources = upcoming ? await getAvailableSources(sport) : [];
   const hasSources = sources.length > 0;
   const initialSource = sources.includes(DEFAULT_PROVIDED_SOURCE)
     ? DEFAULT_PROVIDED_SOURCE
     : (sources[0] ?? DEFAULT_PROVIDED_SOURCE);
 
-  // One board per book (ranked vs that book's real line) + the slate, so the client
-  // can switch books / toggle today / filter by matchup instantly (static/ISR). The
-  // Trends tile's headline row shares the boards' pool load (no extra egress).
+  // One board per book (ranked vs that book's real line) + the slate, so the client can
+  // toggle today / filter by matchup instantly (static/ISR). The page ships one book and
+  // the names of the rest (see shipOneBook). The Trends tile's headline row shares the
+  // boards' pool load (no extra egress).
   let boardsBySource: Record<string, BoardRow[]> = {};
   let medianRows: BoardRow[] = [];
   let slate: { date: string | null; games: TonightGame[] } = { date: null, games: [] };
   let topTrend: TrendRow | null = null;
   if (upcoming) {
-    try {
-      if (hasSources) {
-        const [s, { boards, trends }] = await Promise.all([
-          getTonightSlate(sport),
-          getSourcedBoardsAndTrends(sport, sources, { limit: 150, perStatCap: 30 }, { limit: 3 }),
-        ]);
-        slate = s;
-        boardsBySource = boards;
-        // The tile headlines a STANDARD-line trend when one exists (matching the
-        // site-wide standard-first default); variant-only swings are the fallback.
-        const trendList = trends[initialSource] ?? [];
-        topTrend = trendList.find((r) => !isOverOnly(r.oddsType ?? null)) ?? trendList[0] ?? null;
-        // Books are posting lines but not one produced a row (a scrape that landed
-        // names we can't join, or a slate of props we hold no history for). Without
-        // this the page dead-ends: BoardExplorer's median fallback is handed an empty
-        // array, so it renders "no reads" while our own lines would have served. Only
-        // pay for it on that path — the normal case has already returned rows.
-        if (!Object.values(boards).some((r) => r.length > 0)) {
-          medianRows = await getBoard(sport, { limit: 150, perStatCap: 30 }).catch(
-            (): BoardRow[] => [],
-          );
-        }
-      } else {
-        [slate, medianRows] = await Promise.all([
-          getTonightSlate(sport),
-          getBoard(sport, { limit: 150, perStatCap: 30 }),
-        ]);
-      }
-    } catch {
-      // DB unavailable — render the empty state.
+    // A query that fails leaves its part of the page empty and the page rebuilds soon.
+    const loadSlate = orRetrySoon(getTonightSlate(sport), slate);
+    const medianBoard = () => orRetrySoon(getBoard(sport, BOARD_DEPTH), []);
+    if (hasSources) {
+      const [s, { boards, trends }] = await Promise.all([
+        loadSlate,
+        orRetrySoon(getSourcedBoardsAndTrends(sport, sources, BOARD_DEPTH, { limit: 3 }), {
+          boards: {},
+          trends: {},
+        }),
+      ]);
+      slate = s;
+      boardsBySource = boards;
+      // The tile headlines a STANDARD-line trend when one exists (matching the
+      // site-wide standard-first default); variant-only swings are the fallback.
+      const trendList = trends[initialSource] ?? [];
+      topTrend = trendList.find((r) => !isOverOnly(r.oddsType ?? null)) ?? trendList[0] ?? null;
+      // Books are posting lines but not one produced a row (a scrape that landed
+      // names we can't join, or a slate of props we hold no history for). Without
+      // this the page dead-ends: BoardExplorer's median fallback is handed an empty
+      // array, so it renders "no reads" while our own lines would have served. Only
+      // pay for it on that path — the normal case has already returned rows.
+      if (!Object.values(boards).some((r) => r.length > 0)) medianRows = await medianBoard();
+    } else {
+      [slate, medianRows] = await Promise.all([loadSlate, medianBoard()]);
     }
   }
-  let injuries: InjuryReportRow[] = [];
-  try {
-    injuries = await getInjuryReport(sport);
-  } catch {
-    // Injuries are a nice-to-have on the tile — degrade to the static hint.
-  }
+  // Injuries are a nice-to-have on the tile — without them it shows the static hint.
+  const injuries: InjuryReportRow[] = await orRetrySoon(getInjuryReport(sport), []);
 
+  const board = shipOneBook(boardsBySource, sources, medianRows);
   const hasBoard =
     medianRows.length > 0 ||
     (hasSources && Object.values(boardsBySource).some((r) => r.length > 0));
@@ -132,8 +129,11 @@ export default async function SportHome({ params }: PageProps) {
         <SportSelect section="board" value={sport} includeAll />
       </div>
       <p className="mt-2 max-w-2xl text-sm text-muted">
-        The strongest recent-form reads across the most active {cfg.name} players, ranked
-        by our sample-size-adjusted{' '}
+        The strongest recent-form reads across{' '}
+        {hasSources
+          ? `every ${cfg.name} player the books have a line on`
+          : `the most active ${cfg.name} players`}
+        , ranked by our sample-size-adjusted{' '}
         <strong className="text-foreground">FireFactor</strong>.{' '}
         {hasSources ? (
           <>Lines are the real book numbers — switch books with the selector. </>
@@ -155,10 +155,7 @@ export default async function SportHome({ params }: PageProps) {
         <div className="mt-6">
           <BoardExplorer
             sport={sport}
-            boardsBySource={boardsBySource}
-            sources={sources}
-            defaultSource={initialSource}
-            medianRows={medianRows}
+            board={board}
             games={slate.games}
             slateWord={slateWord}
             slateDate={slate.date}

@@ -109,3 +109,31 @@ export async function fetchEspnInjuries(sport: Sport): Promise<InjuryRow[]> {
   }
   return out;
 }
+
+/** The parts of a stored injury a board shows (see toCardAvailability). */
+export const BOARD_INJURY_FIELDS = {
+  playerId: true,
+  status: true,
+  fantasyStatus: true,
+  detail: true,
+  returnDate: true,
+} as const;
+
+export interface BoardInjury {
+  playerId: number;
+  status: string;
+  fantasyStatus: string | null;
+  detail: string | null;
+  returnDate: Date | null;
+}
+
+/** Whether two sets of injuries would look the same on a board. Order, and the longer
+ *  write-ups only a player page shows, don't count. */
+export function sameOnBoards(a: readonly BoardInjury[], b: readonly BoardInjury[]): boolean {
+  const view = (rows: readonly BoardInjury[]) =>
+    rows
+      .map((r) => JSON.stringify([r.playerId, r.status, r.fantasyStatus, r.detail, r.returnDate]))
+      .sort()
+      .join('\n');
+  return view(a) === view(b);
+}

@@ -5,10 +5,12 @@ import {
   AUTHORITATIVE_MIN_ROWS,
   dedupeUpsertRows,
   buildUpsertChunk,
+  planSync,
   selectBackupRows,
   UPSERT_COLS,
   UPSERT_CHUNK,
   type RowKey,
+  type StoredRow,
   type UpsertRow,
 } from './providedSync';
 
@@ -240,5 +242,88 @@ describe('selectBackupRows', () => {
   });
   it('uses them only for the book that is down', () => {
     expect(picked(['underdog'])).toEqual(['underdog', 'draftkings', 'prizepicks']);
+  });
+});
+
+describe('planSync', () => {
+  const day = new Date('2027-01-01T00:00:00Z');
+  const line = (playerId: number, over: Partial<UpsertRow> = {}): UpsertRow => ({
+    sport: 'nba',
+    playerId,
+    stat: 'pts',
+    source: 'fanduel',
+    gameDate: day,
+    line: 20.5,
+    oddsType: 'standard',
+    overOdds: -110,
+    underOdds: -110,
+    multiplier: null,
+    ...over,
+  });
+  /** A board past AUTHORITATIVE_MIN_ROWS, so dropped lines count as gone. */
+  const board = Array.from({ length: AUTHORITATIVE_MIN_ROWS }, (_, i) => line(i + 1));
+  const stored = (rows: UpsertRow[]): Map<string, StoredRow[]> =>
+    new Map([['nba', rows.map((r, i) => ({ ...r, id: i + 1 }))]]);
+
+  it('writes nothing when nothing changed', () => {
+    expect(planSync(board, stored(board))).toEqual({ write: [], remove: [], moved: new Set() });
+  });
+
+  it('writes a new line and refreshes its player', () => {
+    const added = line(99);
+    const plan = planSync([...board, added], stored(board));
+    expect(plan.write).toEqual([added]);
+    expect([...plan.moved]).toEqual(['nba|99|pts']);
+  });
+
+  it('stores a small price change without refreshing any page', () => {
+    const nudged = board.map((r) => (r.playerId === 3 ? line(3, { overOdds: -112 }) : r));
+    const plan = planSync(nudged, stored(board));
+    expect(plan.write).toEqual([line(3, { overOdds: -112 })]);
+    expect(plan.moved.size).toBe(0);
+  });
+
+  it('stores and refreshes a real price change', () => {
+    const plan = planSync(
+      board.map((r) => (r.playerId === 3 ? line(3, { overOdds: -135 }) : r)),
+      stored(board),
+    );
+    expect(plan.write).toHaveLength(1);
+    expect([...plan.moved]).toEqual(['nba|3|pts']);
+  });
+
+  it('stores a changed payout multiplier', () => {
+    const before = board.map((r) => ({ ...r, multiplier: 1.5 }));
+    const after = before.map((r) => (r.playerId === 3 ? { ...r, multiplier: 1.7 } : r));
+    expect(planSync(after, stored(before)).write).toEqual([after[2]]);
+  });
+
+  it('removes the old number when a line moves', () => {
+    const plan = planSync(
+      board.map((r) => (r.playerId === 3 ? line(3, { line: 21.5 }) : r)),
+      stored(board),
+    );
+    expect(plan.write.map((r) => r.line)).toEqual([21.5]);
+    expect(plan.remove.map((r) => [r.playerId, r.line])).toEqual([[3, 20.5]]);
+  });
+
+  it('leaves alone the books and days this run did not fetch', () => {
+    const others = [
+      line(50, { source: 'caesars' }),
+      line(51, { gameDate: new Date('2027-01-02T00:00:00Z') }),
+    ];
+    expect(planSync(board, stored([...board, ...others])).remove).toEqual([]);
+  });
+
+  it('rewrites a thin board in full, since its dropped rungs stay and newest wins', () => {
+    const thin = [line(1), line(2)];
+    const plan = planSync(thin, stored([...thin, line(1, { line: 21.5 })]));
+    expect(plan.write).toEqual(thin);
+    expect(plan.remove).toEqual([]);
+    expect(plan.moved.size).toBe(0);
+  });
+
+  it('writes everything and removes nothing when the stored lines could not be read', () => {
+    expect(planSync(board, new Map())).toEqual({ write: board, remove: [], moved: new Set() });
   });
 });

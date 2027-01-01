@@ -5,7 +5,11 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 // threw straight out of the sport loop and failed the whole job, even though every
 // sport's ESPN feed had been fetched fine.
 
-const playerInjury = vi.hoisted(() => ({ deleteMany: vi.fn(), createMany: vi.fn() }));
+const playerInjury = vi.hoisted(() => ({
+  findMany: vi.fn(),
+  deleteMany: vi.fn(),
+  createMany: vi.fn(),
+}));
 const player = vi.hoisted(() => ({ findMany: vi.fn() }));
 const $transaction = vi.hoisted(() => vi.fn());
 const recordIngestRun = vi.hoisted(() => vi.fn());
@@ -13,7 +17,10 @@ const fetchEspnInjuries = vi.hoisted(() => vi.fn());
 
 vi.mock('../lib/db', () => ({ db: { playerInjury, player, $transaction, $disconnect: vi.fn() } }));
 vi.mock('./ingestRun', () => ({ recordIngestRun }));
-vi.mock('./injuries', () => ({ fetchEspnInjuries }));
+vi.mock('./injuries', async (original) => ({
+  ...(await original<typeof import('./injuries')>()),
+  fetchEspnInjuries,
+}));
 // Every sport in season, so the loop takes the full fetch+write path each time.
 vi.mock('../lib/seasonWindow', () => ({
   shouldIngest: () => true,
@@ -61,6 +68,7 @@ beforeEach(() => {
       detail: null, returnDate: null, comment: null, news: null, reportedAt: null },
   ]);
   player.findMany.mockResolvedValue([{ id: 1, firstName: 'Test', lastName: 'Player' }]);
+  playerInjury.findMany.mockResolvedValue([]);
   playerInjury.deleteMany.mockResolvedValue({ count: 0 });
   $transaction.mockResolvedValue([]);
 });

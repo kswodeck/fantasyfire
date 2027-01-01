@@ -8,6 +8,7 @@ afterEach(cleanup);
 import { BoardExplorer } from './BoardExplorer';
 import { SelectedSlateProvider } from './SelectedSlateProvider';
 import { SelectedSourceProvider } from './SelectedSourceProvider';
+import { EMPTY_BOARD } from '@/lib/bookBoard';
 import type { BoardRow } from '@/lib/types';
 
 // A board whose rows lean on last season (the opening weeks of a new season, when the
@@ -60,10 +61,7 @@ function renderBoard(rows: BoardRow[]) {
         <SelectedSlateProvider>
           <BoardExplorer
             sport="nfl"
-            boardsBySource={{}}
-            sources={[]}
-            defaultSource="prizepicks"
-            medianRows={rows}
+            board={{ ...EMPTY_BOARD, medianRows: rows }}
             games={[]}
             slateWord="This week"
             slateDate={null}

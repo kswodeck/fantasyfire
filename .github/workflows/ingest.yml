@@ -125,6 +125,16 @@ jobs:
         if: ${{ success() || failure() }}
         run: pnpm schedule
 
+      # The boards rebuild when told to, not on a 15-minute clock, so tell them last
+      # night's stats and today's schedule are in. Same secret the lines job uses;
+      # without it this step only logs that it was skipped.
+      - name: Refresh boards
+        if: ${{ success() || failure() }}
+        env:
+          REVALIDATE_SECRET: ${{ secrets.REVALIDATE_SECRET }}
+          NEXT_PUBLIC_SITE_URL: ${{ vars.NEXT_PUBLIC_SITE_URL || 'https://fantasyfire.app' }}
+        run: pnpm boards:refresh
+
       # Ping IndexNow (Bing/Yandex/DDG) with tonight's changed URLs — changed
       # player pages + in-season boards — for near-instant recrawl. Best-effort
       # and non-fatal; Google ignores IndexNow (the sitemap covers it). Needs

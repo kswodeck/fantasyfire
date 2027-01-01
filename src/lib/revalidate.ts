@@ -6,6 +6,8 @@
 // (global fetch only) and strictly best-effort: callers must never let a failed
 // revalidation fail the ingest.
 
+import type { Sport } from '@/lib/sports';
+
 export interface RevalidateResult {
   submitted: number;
   ok: boolean;
@@ -23,9 +25,31 @@ const MAX_PATHS_PER_REQUEST = 5_000;
  *  - REVALIDATE_SECRET is unset (feature off),
  *  - the site origin is localhost (nothing to revalidate in dev).
  */
-export async function submitRevalidate(paths: string[], siteUrl: string): Promise<RevalidateResult> {
-  const unique = [...new Set(paths)];
-  if (unique.length === 0) return { submitted: 0, ok: true, status: null, skippedReason: 'no-paths' };
+export function submitRevalidate(paths: string[], siteUrl: string): Promise<RevalidateResult> {
+  return submit('paths', paths, siteUrl);
+}
+
+/**
+ * Ask the deployed site to rebuild the boards showing these sports: the home page, the
+ * all-sports board, each sport's board and its game pages (see lib/server/boardTag.ts).
+ * Skips for the same reasons as submitRevalidate.
+ */
+export function submitBoardRevalidate(
+  sports: readonly Sport[],
+  siteUrl: string,
+): Promise<RevalidateResult> {
+  return submit('boards', sports, siteUrl);
+}
+
+async function submit(
+  field: 'paths' | 'boards',
+  items: readonly string[],
+  siteUrl: string,
+): Promise<RevalidateResult> {
+  const unique = [...new Set(items)];
+  if (unique.length === 0) {
+    return { submitted: 0, ok: true, status: null, skippedReason: `no-${field}` };
+  }
 
   const secret = process.env.REVALIDATE_SECRET;
   if (!secret) return { submitted: 0, ok: true, status: null, skippedReason: 'no-secret' };
@@ -50,7 +74,7 @@ export async function submitRevalidate(paths: string[], siteUrl: string): Promis
     const res = await fetch(endpoint, {
       method: 'POST',
       headers: { 'content-type': 'application/json', 'x-revalidate-secret': secret },
-      body: JSON.stringify({ paths: batch }),
+      body: JSON.stringify({ [field]: batch }),
     });
     lastStatus = res.status;
     if (res.status !== 200) allOk = false;

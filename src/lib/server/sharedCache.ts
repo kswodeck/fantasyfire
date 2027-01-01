@@ -33,7 +33,7 @@ export function sharedCache<A extends unknown[], R>(
  * unstable_cache lowers the page's revalidate to its own TTL (next/dist/server/web/
  * spec-extension/unstable-cache.js), so a 6h entry would quietly turn the 24h player
  * pages into 6h pages — 4x the regenerations and ISR writes this is meant to save.
- * 24h matches the longest consumer (player/stat pages). Shorter-lived pages (15-min
+ * 24h matches the longest consumer (player/stat pages). Pages rebuilt more often (the
  * boards) may see a table up to a day old; a season average barely moves in a day.
  */
 export const SEASON_AGGREGATE_TTL = 24 * 60 * 60;

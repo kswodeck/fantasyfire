@@ -6,7 +6,14 @@
 // links and the league chip stay correct in a mixed list.
 import { SPORT_LIST, type Sport } from '@/lib/sports';
 import { orderSources } from '@/lib/providedSources';
-import { bestVariantScore } from '@/lib/payoutVariant';
+import {
+  compareRows,
+  EMPTY_BOARD,
+  isReadable,
+  shipOneBook,
+  type BoardScope,
+  type BookBoard,
+} from '@/lib/bookBoard';
 import type { BoardRow, TrendRow } from '@/lib/types';
 import {
   getBoard,
@@ -16,6 +23,7 @@ import {
   getSourcedTrends,
   hasUpcomingGames,
 } from './players';
+import { orRetrySoon } from './boardTag';
 import { getAvailableSources } from './providedLines';
 
 // Top-N kept after merging the (up to 3) per-sport lists — a deep-enough cross-sport
@@ -26,22 +34,15 @@ const MERGE_CAP = 200;
 async function activeSports(): Promise<Sport[]> {
   const flags = await Promise.all(
     SPORT_LIST.map(async (s) =>
-      (await hasUpcomingGames(s).catch(() => false)) ? s : null,
+      (await orRetrySoon(hasUpcomingGames(s), false)) ? s : null,
     ),
   );
   return flags.filter((s): s is Sport => s !== null);
 }
 
 function rankBoard(rows: BoardRow[]): BoardRow[] {
-  // Same key as the per-sport boards: the SHOWN line's read first (the board must
-  // look strictly FireFactor-sorted), best-rung as the tie-break.
   return [...rows]
-    .sort(
-      (a, b) =>
-        b.fireScore.score - a.fireScore.score ||
-        bestVariantScore(b.fireScore.score, b.variants) -
-          bestVariantScore(a.fireScore.score, a.variants),
-    )
+    .sort(compareRows)
     .slice(0, MERGE_CAP)
     .map((r, i) => ({ ...r, rank: i + 1 }));
 }
@@ -53,13 +54,13 @@ function rankTrends(rows: TrendRow[]): TrendRow[] {
     .map((r, i) => ({ ...r, rank: i + 1 }));
 }
 
+/** How deep each sport's board goes, before the client's filters. */
+export const BOARD_DEPTH = { limit: 150, perStatCap: 30 } as const;
+
 export interface AllSportsBoard {
-  /** One merged, FireFactor-ranked board per book (across the sports that list it). */
-  boardsBySource: Record<string, BoardRow[]>;
-  /** Books available in at least one active sport, in display order. */
-  sources: string[];
-  /** Median-line fallback merged across sports — used only when no book lines exist. */
-  medianRows: BoardRow[];
+  board: BookBoard;
+  /** Whether any sport produced a row at all, readable or not. */
+  hasBoard: boolean;
   /** Teams playing on each sport's current slate — drives the "Today only" switch
    *  (a row is on the slate when its player's team appears under its sport). */
   todayTeamsBySport: Record<string, string[]>;
@@ -69,14 +70,9 @@ export interface AllSportsBoard {
 
 export async function getAllSportsBoard(): Promise<AllSportsBoard> {
   const active = await activeSports();
-  if (active.length === 0)
-    return {
-      boardsBySource: {},
-      sources: [],
-      medianRows: [],
-      todayTeamsBySport: {},
-      anyUpcoming: false,
-    };
+  if (active.length === 0) {
+    return { board: EMPTY_BOARD, hasBoard: false, todayTeamsBySport: {}, anyUpcoming: false };
+  }
 
   // Per sport: its real-book boards when any book is ingested, else its median board
   // (mirrors the single-sport Heat Check page's source/median split).
@@ -86,17 +82,12 @@ export async function getAllSportsBoard(): Promise<AllSportsBoard> {
     active.map(async (sport) => {
       const [boards, slate] = await Promise.all([
         (async () => {
-          const sources = await getAvailableSources(sport).catch((): string[] => []);
+          const sources = await getAvailableSources(sport);
           if (sources.length > 0) {
-            const bySource = await getSourcedBoards(sport, sources, {
-              limit: 150,
-              perStatCap: 30,
-            }).catch((): Record<string, BoardRow[]> => ({}));
+            const bySource = await orRetrySoon(getSourcedBoards(sport, sources, BOARD_DEPTH), {});
             return { sources, bySource, median: [] as BoardRow[] };
           }
-          const median = await getBoard(sport, { limit: 150, perStatCap: 30 }).catch(
-            (): BoardRow[] => [],
-          );
+          const median = await orRetrySoon(getBoard(sport, BOARD_DEPTH), []);
           return {
             sources: [] as string[],
             bySource: {} as Record<string, BoardRow[]>,
@@ -106,7 +97,7 @@ export async function getAllSportsBoard(): Promise<AllSportsBoard> {
         // TODAY, not "the next slate": the merged board's switch says "Today only",
         // so a weekly league whose next kickoff is days away must contribute no
         // teams rather than its whole upcoming week (see getTodaySlateTeams).
-        getTodaySlateTeams(sport).catch((): string[] => []),
+        orRetrySoon(getTodaySlateTeams(sport), []),
       ]);
       return { sport, ...boards, slate };
     }),
@@ -126,7 +117,30 @@ export async function getAllSportsBoard(): Promise<AllSportsBoard> {
     if (slate.length > 0) todayTeamsBySport[sport] = slate;
   }
 
-  return { boardsBySource, sources, medianRows, todayTeamsBySport, anyUpcoming: true };
+  return {
+    board: shipOneBook(boardsBySource, sources, medianRows),
+    hasBoard: medianRows.length > 0 || Object.values(boardsBySource).some((r) => r.length > 0),
+    todayTeamsBySport,
+    anyUpcoming: true,
+  };
+}
+
+/** One book's rows for one sport, exactly as the sport's own board would list them. */
+async function sportBookRows(sport: Sport, source: string): Promise<BoardRow[]> {
+  const sources = await getAvailableSources(sport);
+  if (!sources.includes(source)) return [];
+  // Only this book's players are loaded, but its prices are still compared with every book.
+  const boards = await getSourcedBoards(sport, [source], { ...BOARD_DEPTH, compareWith: sources });
+  return boards[source] ?? [];
+}
+
+/** The rows a board left out for one of its other books (see lib/bookBoard.ts). */
+export async function getBookRows(scope: BoardScope, source: string): Promise<BoardRow[]> {
+  if (scope !== 'all') return (await sportBookRows(scope, source)).filter(isReadable);
+  const perSport = await Promise.all(
+    (await activeSports()).map((sport) => sportBookRows(sport, source)),
+  );
+  return rankBoard(perSport.flat()).filter(isReadable);
 }
 
 export interface AllSportsTrends {

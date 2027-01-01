@@ -13,13 +13,16 @@ import {
   getTonightSlate,
   hasUpcomingGames,
 } from '@/lib/server/players';
+import { orRetrySoon, tagBoard } from '@/lib/server/boardTag';
 import { getAvailableSources } from '@/lib/server/providedLines';
 import { DEFAULT_PROVIDED_SOURCE } from '@/lib/providedSources';
 import { formatIsoDate } from '@/lib/format';
 import { SPORTS, isSport, type Sport } from '@/lib/sports';
-import type { BoardRow, TonightGame } from '@/lib/types';
+import type { TonightGame } from '@/lib/types';
 
-export const revalidate = 900; // 15 min — rows come from the same scan as /board
+// Rebuilt when this sport's lines, injuries or stats change (see tagBoard); 6h is only
+// the fallback.
+export const revalidate = 21600;
 export const dynamicParams = true;
 
 export function generateStaticParams() {
@@ -31,13 +34,10 @@ export function generateStaticParams() {
 type PageProps = { params: Promise<{ sport: string; gameId: string }> };
 
 async function findGame(sport: Sport, gameId: string): Promise<TonightGame | null> {
-  const { games } = await getTonightSlate(sport).catch(() => ({
-    date: null,
-    games: [] as TonightGame[],
-  }));
+  const { games } = await orRetrySoon(getTonightSlate(sport), { date: null, games: [] });
   return (
     games.find((g) => g.externalId === gameId) ??
-    (await getScheduledGame(sport, gameId).catch(() => null))
+    (await orRetrySoon(getScheduledGame(sport, gameId), null))
   );
 }
 
@@ -67,9 +67,10 @@ export default async function GamePage({ params }: PageProps) {
   const { sport: raw, gameId } = await params;
   if (!isSport(raw)) notFound();
   const sport: Sport = raw;
+  await tagBoard(sport);
   const cfg = SPORTS[sport];
 
-  const upcoming = await hasUpcomingGames(sport).catch(() => true);
+  const upcoming = await orRetrySoon(hasUpcomingGames(sport), true);
   const game = upcoming ? await findGame(sport, gameId) : null;
 
   const crumbs = (label: string) => (
@@ -102,32 +103,20 @@ export default async function GamePage({ params }: PageProps) {
   }
 
   // Real book lines (PrizePicks, …) for this sport, else our median line.
-  const sources = await getAvailableSources(sport).catch((): string[] => []);
+  const sources = await getAvailableSources(sport);
   const hasSources = sources.length > 0;
   const initialSource = sources.includes(DEFAULT_PROVIDED_SOURCE)
     ? DEFAULT_PROVIDED_SOURCE
     : (sources[0] ?? DEFAULT_PROVIDED_SOURCE);
 
-  const teams = new Set([game.home.abbr, game.away.abbr].filter((a): a is string => !!a));
-  const forTeams = (rows: BoardRow[]) =>
-    rows.filter((r) => r.player.teamAbbreviation && teams.has(r.player.teamAbbreviation));
-
-  // Same board scan as /board (generous caps so neither team is truncated), then keep
-  // only this game's two teams.
-  let boardsBySource: Record<string, BoardRow[]> = {};
-  let medianRows: BoardRow[] = [];
-  try {
-    if (hasSources) {
-      const all = await getSourcedBoards(sport, sources, { limit: 600, perStatCap: 60 });
-      boardsBySource = Object.fromEntries(
-        Object.entries(all).map(([s, rows]) => [s, forTeams(rows)]),
-      );
-    } else {
-      medianRows = forTeams(await getBoard(sport, { limit: 600, perStatCap: 60 }));
-    }
-  } catch {
-    // DB unavailable — GameLeans renders its empty state.
-  }
+  // Same board as the sport's Heat Check, but only these two rosters are loaded and
+  // ranked, with caps generous enough that neither team is truncated.
+  const teams = [game.home.abbr, game.away.abbr].filter((a): a is string => !!a);
+  const depth = { limit: 600, perStatCap: 60, teams };
+  const boardsBySource = hasSources
+    ? await orRetrySoon(getSourcedBoards(sport, sources, depth), {})
+    : {};
+  const medianRows = hasSources ? [] : await orRetrySoon(getBoard(sport, depth), []);
 
   const pitchers =
     sport === 'mlb' && (game.awayProbablePitcher || game.homeProbablePitcher)
