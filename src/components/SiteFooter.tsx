@@ -1,4 +1,4 @@
-import Link from 'next/link';
+import Link from '@/components/AppLink';
 import { FlameMark } from './FlameMark';
 import { SocialIcon } from './SocialIcons';
 import { SITE, activeSocials } from '@/lib/site';

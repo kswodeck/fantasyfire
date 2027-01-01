@@ -5,7 +5,7 @@ import dynamic from 'next/dynamic';
 import { usePathname, useRouter } from 'next/navigation';
 import type { BoardRow, PlayerResearch } from '@/lib/types';
 import { STAT_DEFS, statKeysForSport, altLineTable, type StatKey } from '@/lib/stats';
-import { statKeySchema, lineSchema } from '@/lib/schemas';
+import { parseLineParam } from '@/lib/lineParam';
 import { fairPriceReadout } from '@/lib/odds';
 import { num1, pct } from '@/lib/format';
 import { track } from '@/lib/analytics';
@@ -113,14 +113,11 @@ export function PlayerResearchClient({
   // chip); the URL-derived values are applied right after hydration.
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
-    const sp = statKeySchema.safeParse(params.get('stat') ?? undefined);
+    const urlStat = statKeys.find((k) => k === params.get('stat'));
     // eslint-disable-next-line react-hooks/set-state-in-effect
-    if (sp.success && statKeys.includes(sp.data) && sp.data !== initialStat) setStat(sp.data);
-    const lp = params.get('line');
-    if (lp !== null) {
-      const parsed = lineSchema.safeParse(lp);
-      if (parsed.success) setLine(parsed.data);
-    }
+    if (urlStat && urlStat !== initialStat) setStat(urlStat);
+    const urlLine = parseLineParam(params.get('line'));
+    if (urlLine !== null) setLine(urlLine);
     const srcP = params.get('source');
     if (srcP !== null && availableSources.includes(srcP)) {
       urlPinnedSource.current = true;

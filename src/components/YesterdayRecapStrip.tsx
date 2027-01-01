@@ -1,4 +1,4 @@
-import Link from 'next/link';
+import Link from '@/components/AppLink';
 import type { Sport } from '@/lib/sports';
 import type { RecapRow, YesterdayRecap } from '@/lib/types';
 import { formatIsoDate } from '@/lib/format';

@@ -1,7 +1,7 @@
 'use client';
 
 import { useMemo, useState, type ReactNode } from 'react';
-import Link from 'next/link';
+import Link from '@/components/AppLink';
 import { useFavorites } from '@/hooks/useFavorites';
 import { useSavedProps } from '@/hooks/useSavedProps';
 import { removeFavorite } from '@/lib/favorites';

@@ -1,7 +1,7 @@
 'use client';
 
 import { useState } from 'react';
-import Link from 'next/link';
+import Link from '@/components/AppLink';
 import type { TrendRow, TrendRung } from '@/lib/types';
 import { getTeam } from '@/lib/teams';
 import { pct } from '@/lib/format';

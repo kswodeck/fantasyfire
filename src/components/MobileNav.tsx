@@ -2,7 +2,7 @@
 
 import { useEffect, useId, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import Link from 'next/link';
+import Link from '@/components/AppLink';
 import { usePathname } from 'next/navigation';
 import { SPORTS, type Sport } from '@/lib/sports';
 import { NAV_SPORT_ORDER, sectionHref, sportSections } from '@/lib/sportNav';

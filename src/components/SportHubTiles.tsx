@@ -1,4 +1,4 @@
-import Link from 'next/link';
+import Link from '@/components/AppLink';
 import type { Sport } from '@/lib/sports';
 import type { InjuryReportRow, TonightGame, TrendRow } from '@/lib/types';
 import { sectionHref, sportSections } from '@/lib/sportNav';

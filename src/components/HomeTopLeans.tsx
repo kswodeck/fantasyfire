@@ -1,6 +1,6 @@
 'use client';
 
-import Link from 'next/link';
+import Link from '@/components/AppLink';
 import type { Sport } from '@/lib/sports';
 import type { BoardRow } from '@/lib/types';
 import { BoardTable } from './BoardTable';

@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { MAX_LINE } from '@/lib/lineParam';
 import { STAT_KEYS, type StatKey } from '@/lib/stats/types';
 
 /** A researchable stat key (pts, reb, …, pra, stocks). */
@@ -9,7 +10,7 @@ export const lineSchema = z.coerce
   .number()
   .finite()
   .min(0)
-  .max(500);
+  .max(MAX_LINE);
 
 /** American odds: non-zero integer with magnitude ≥ 100 (e.g. -110, +150). */
 export const americanOddsSchema = z.coerce

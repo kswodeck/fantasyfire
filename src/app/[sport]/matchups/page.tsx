@@ -13,7 +13,7 @@ import { STAT_DEFS, type StatKey, type PosBucket } from '@/lib/stats';
 import { SPORT_LIST, SPORTS, isSport, type Sport } from '@/lib/sports';
 import type { DvpTableRow } from '@/lib/types';
 
-export const revalidate = 3600;
+export const revalidate = 21600; // 6h — the data behind it lands once a night
 export const dynamicParams = false;
 
 export function generateStaticParams() {

@@ -1,7 +1,7 @@
 'use client';
 
 import { useMemo, useState } from 'react';
-import Link from 'next/link';
+import Link from '@/components/AppLink';
 import type { Sport } from '@/lib/sports';
 import type { InjuryReportRow } from '@/lib/types';
 import { formatIsoDate } from '@/lib/format';
