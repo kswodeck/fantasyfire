@@ -24,8 +24,8 @@ Origins and the original single-sport spec: [`docs/PLAN.md`](docs/PLAN.md)
   lower bound) on the per-sport **Top Leans** board. Never a pick or +EV claim.
 - **Daily-changing boards** — Today's slate, Streaks, Trends, Leaders, Matchups.
 - **Real lines (optional, off by default)** — public DFS/sportsbook feeds (PrizePicks +
-  Underdog direct, plus RotoWire's picks aggregator for Sleeper / DK Pick6 / RT Sports /
-  sportsbooks) populate `ProvidedLine`; when enabled the board + player pages prefer the
+  Underdog / Sleeper / DK Pick6 direct, plus RotoWire's picks aggregator for RT Sports /
+  sportsbooks and as the backup for Underdog / Pick6) populate `ProvidedLine`; when enabled the board + player pages prefer the
   real number over our median line, with a per-book dropdown. See `.env.example`.
 - **Fair-price readout** — enter the book's odds → implied probability, no-vig fair
   price, and edge vs. the historical hit rate.
@@ -103,7 +103,9 @@ The hard part of this product is the data, not the math.
   FireFactor) from game logs.
 - **Three free, keyless, unofficial sources**, one ingest job per sport:
   - **NBA → `stats.nba.com`** (`playerindex` + `leaguegamelog`). Free but
-    **frequently blocks datacenter/cloud IPs** (AWS / Vercel / sometimes CI).
+    **blocks datacenter/cloud IPs**, GitHub Actions included, so the nightly run
+    really uses ESPN for rosters, players and box scores
+    ([`src/ingest/espn-fallback.ts`](src/ingest/espn-fallback.ts)).
   - **MLB → `statsapi.mlb.com`** — generally **not** IP-blocked.
   - **NFL / NHL / WNBA / MLS / CFB / CBB → ESPN's hidden site API** — generally **not**
     IP-blocked (ESPN is also the documented NBA fallback host). The four

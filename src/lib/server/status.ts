@@ -3,6 +3,15 @@
 import 'server-only';
 import { db } from '@/lib/db';
 import { SPORT_LIST, type Sport } from '@/lib/sports';
+import {
+  BOOK_FEEDS,
+  BOOK_JOB_FILTER,
+  bookJob,
+  bookState,
+  failureStreak,
+  type BookFeed,
+  type BookState,
+} from '@/lib/bookHealth';
 // Pure freshness rules live in a DB-free module so they can be unit-tested
 // (this file is server-only). Re-exported so existing importers are unaffected.
 import {
@@ -49,13 +58,55 @@ export interface SportFreshness {
   upcomingGames: number;
 }
 
+/** One book feed inside the lines ingest (see src/lib/bookHealth.ts). */
+export interface BookStatus {
+  feed: BookFeed;
+  state: BookState;
+  /** ISO timestamp of its last successful pull, or null if none is on record. */
+  lastGoodAt: string | null;
+  /** Lines the latest run got for it — from RotoWire when `state` is "backup". */
+  lines: number | null;
+}
+
 export interface IngestStatus {
   generatedAt: string;
   jobs: JobStatus[];
   sports: SportFreshness[];
+  /** Empty until the lines ingest has recorded its first per-book results. */
+  books: BookStatus[];
   /** True when every job that gates the banner ran successfully within the cadence:
-   *  the in-season sport pulls, plus provided lines. See affectsHealthBanner. */
+   *  the in-season sport pulls, plus provided lines. See affectsHealthBanner. A book
+   *  that is down with no backup also clears it. */
   healthy: boolean;
+}
+
+async function getBookStatus(): Promise<BookStatus[]> {
+  const [recent, lastGood] = await Promise.all([
+    db.ingestRun.findMany({
+      where: { job: BOOK_JOB_FILTER },
+      orderBy: { startedAt: 'desc' },
+      take: BOOK_FEEDS.length * 10, // enough runs each to tell a blip from an outage
+      select: { job: true, status: true, rowsWritten: true },
+    }),
+    db.ingestRun.groupBy({
+      by: ['job'],
+      where: { job: BOOK_JOB_FILTER, status: 'success' },
+      _max: { startedAt: true },
+    }),
+  ]);
+  const goodByJob = new Map(lastGood.map((g) => [g.job, g._max.startedAt]));
+  return BOOK_FEEDS.flatMap((feed) => {
+    const runs = recent.filter((r) => r.job === bookJob(feed));
+    if (runs.length === 0) return [];
+    return [
+      {
+        feed,
+        state: bookState({ failures: failureStreak(runs), rowsWritten: runs[0].rowsWritten }),
+        lastGoodAt: goodByJob.get(bookJob(feed))?.toISOString() ?? null,
+        lines: runs[0].rowsWritten,
+      },
+    ];
+  });
 }
 
 function startOfTodayUtc(now: Date): Date {
@@ -66,18 +117,24 @@ function startOfTodayUtc(now: Date): Date {
 
 export async function getIngestStatus(now: Date = new Date()): Promise<IngestStatus> {
   // Latest run per job from a single recent slice (cheap; indexed by job+startedAt).
-  const recent = await db.ingestRun.findMany({
-    orderBy: { startedAt: 'desc' },
-    take: 200,
-    select: {
-      job: true,
-      status: true,
-      startedAt: true,
-      durationMs: true,
-      rowsWritten: true,
-      error: true,
-    },
-  });
+  // The per-book records are far more numerous and read separately, so they are left
+  // out here — otherwise they'd push the daily jobs out of the slice.
+  const [recent, books] = await Promise.all([
+    db.ingestRun.findMany({
+      where: { NOT: { job: BOOK_JOB_FILTER } },
+      orderBy: { startedAt: 'desc' },
+      take: 200,
+      select: {
+        job: true,
+        status: true,
+        startedAt: true,
+        durationMs: true,
+        rowsWritten: true,
+        error: true,
+      },
+    }),
+    getBookStatus(),
+  ]);
   const latestByJob = new Map<string, (typeof recent)[number]>();
   for (const r of recent) if (!latestByJob.has(r.job)) latestByJob.set(r.job, r);
 
@@ -154,7 +211,7 @@ export async function getIngestStatus(now: Date = new Date()): Promise<IngestSta
       : j,
   );
   const anySportInSeason = SPORT_LIST.some(inSeason);
-  const healthy = displayJobs
+  const jobsHealthy = displayJobs
     .filter((j) =>
       affectsHealthBanner(j.job, {
         isSportPull: pulls.includes(j.job),
@@ -164,5 +221,7 @@ export async function getIngestStatus(now: Date = new Date()): Promise<IngestSta
     )
     .every((j) => !j.stale);
 
-  return { generatedAt: now.toISOString(), jobs: displayJobs, sports, healthy };
+  const healthy = jobsHealthy && !(anySportInSeason && books.some((b) => b.state === 'down'));
+
+  return { generatedAt: now.toISOString(), jobs: displayJobs, sports, books, healthy };
 }

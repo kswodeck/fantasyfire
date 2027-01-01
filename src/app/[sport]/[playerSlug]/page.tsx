@@ -276,7 +276,12 @@ export default async function PlayerPage({ params }: PageProps) {
         </div>
       </header>
 
-      <PlayerBioBar bio={research.bio} experience={experience} sport={sport} />
+      <PlayerBioBar
+        bio={research.bio}
+        experience={experience}
+        sport={sport}
+        draftKnown={player.externalId > 0}
+      />
 
       <SaveNudge />
 

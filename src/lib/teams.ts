@@ -279,6 +279,11 @@ export function playerHeadshotUrl(sport: Sport, externalId: number, size: Headsh
     // ESPN serves one full headshot per athlete id (used for both sizes).
     return `https://a.espncdn.com/i/headshots/${league}/players/full/${externalId}.png`;
   }
+  // A negative NBA id is an ESPN athlete id: that player was added by the ESPN
+  // fallback and has no stats.nba.com PERSON_ID yet (see src/ingest/nbaRoster.ts).
+  if (externalId < 0) {
+    return `https://a.espncdn.com/i/headshots/nba/players/full/${-externalId}.png`;
+  }
   const px = size === 'lg' ? '1040x760' : '260x190';
   return `https://cdn.nba.com/headshots/nba/latest/${px}/${externalId}.png`;
 }

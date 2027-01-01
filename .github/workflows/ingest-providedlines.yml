@@ -2,8 +2,9 @@ name: Ingest provided lines + injuries (PrizePicks + Underdog + RotoWire + ESPN)
 
 # Scrapes player-prop lines into the PROD `ProvidedLine` table on a schedule, so the
 # real lines stay fresh WITHOUT a local machine being on (the old Windows task is
-# retired). Sources: PrizePicks + Underdog (direct) and RotoWire's public picks
-# aggregator (adds Sleeper, DraftKings Pick6, RT Sports + sportsbooks). All reach
+# retired). Sources: PrizePicks, Underdog, Sleeper + DK Pick6 (direct) and RotoWire's
+# public picks aggregator (adds RT Sports + sportsbooks, and standard lines for
+# Underdog/Pick6 while their own feeds are down). All reach
 # GitHub's runners directly — NO proxy, no residential dependency.
 #
 # Also refreshes player injury / availability (`PlayerInjury`) from the public ESPN
@@ -44,6 +45,8 @@ name: Ingest provided lines + injuries (PrizePicks + Underdog + RotoWire + ESPN)
 #   REVALIDATE_SECRET (secret)            — same value set on the Vercel deployment
 #   NEXT_PUBLIC_SITE_URL (variable)       — public site origin, e.g. https://fantasyfire.app
 #   PROVIDED_LINES_ENABLED (variable)     — "true" to ping revalidation for moved lines
+# Optional (alerts when a single book goes down or recovers):
+#   DISCORD_CONTENT_PACK_WEBHOOK_URL (secret)
 
 on:
   # SPARSE FALLBACK ONLY — the real cadence comes from cron-job.org, which calls this
@@ -108,6 +111,9 @@ jobs:
       # every post-ingest revalidation ping is skipped ("bad-site-url").
       NEXT_PUBLIC_SITE_URL: ${{ vars.NEXT_PUBLIC_SITE_URL || 'https://fantasyfire.app' }}
       PROVIDED_LINES_ENABLED: ${{ vars.PROVIDED_LINES_ENABLED }}
+      # Private owner channel (shared with social.yml/weekly.yml): told when a book has
+      # failed three runs in a row, and when it recovers. Unset = the alert is only logged.
+      DISCORD_CONTENT_PACK_WEBHOOK_URL: ${{ secrets.DISCORD_CONTENT_PACK_WEBHOOK_URL || '' }}
     steps:
       - uses: actions/checkout@v4
 

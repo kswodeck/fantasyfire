@@ -5,6 +5,7 @@ import {
   AUTHORITATIVE_MIN_ROWS,
   dedupeUpsertRows,
   buildUpsertChunk,
+  selectBackupRows,
   UPSERT_COLS,
   UPSERT_CHUNK,
   type RowKey,
@@ -222,5 +223,22 @@ describe('dedupe guards the authoritative-prune threshold', () => {
     expect(staleRows(stored, asKeys(thin))).toHaveLength(1);
     // Deduped count → thin-board path leaves it alone.
     expect(staleRows(stored, asKeys(deduped))).toHaveLength(0);
+  });
+});
+
+describe('selectBackupRows', () => {
+  const rows = [
+    { source: 'underdog', backup: true },
+    { source: 'pick6', backup: true },
+    { source: 'draftkings' },
+    { source: 'prizepicks' },
+  ];
+  const picked = (down: string[]) => selectBackupRows(rows, new Set(down)).map((r) => r.source);
+
+  it('ignores aggregator rows while the book itself is working', () => {
+    expect(picked([])).toEqual(['draftkings', 'prizepicks']);
+  });
+  it('uses them only for the book that is down', () => {
+    expect(picked(['underdog'])).toEqual(['underdog', 'draftkings', 'prizepicks']);
   });
 });

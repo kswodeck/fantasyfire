@@ -10,11 +10,13 @@
 // yields RT Sports plus the major sportsbooks (DraftKings/FanDuel/BetMGM/Caesars/Hard
 // Rock/BetRivers).
 //
-// We DELIBERATELY skip PrizePicks, Underdog, Sleeper, and DraftKings Pick6 here — their
-// own clients (prizepicks.ts / underdog.ts / sleeper.ts / pick6.ts) scrape them directly
-// and, crucially, carry the payout multipliers + alternate-line ladders RotoWire doesn't
-// expose. Each remaining book fans out to its own ProvidedLine `source`. Fail-safe
-// upstream: if RotoWire is ever unreachable, these sources simply don't appear.
+// PrizePicks and Sleeper are skipped: their own clients scrape them directly and carry
+// the payout multipliers + alternate-line ladders RotoWire doesn't expose. So do
+// Underdog's and DraftKings Pick6's — but both of those have stayed down for weeks at a
+// time, so their rows are emitted flagged `backup`, and the runner uses them only while
+// the direct scraper is down (selectBackupRows). Each remaining book fans out to its own
+// ProvidedLine `source`. Fail-safe upstream: if RotoWire is ever unreachable, these
+// sources simply don't appear.
 //
 // Shape: { entities[], markets[], events[], props[] }.
 //   entities[] : { entityID, eventID, sport, name, team, pos }            (the player)
@@ -38,10 +40,10 @@ const HEADERS = {
 /** RotoWire sport string → our Sport (others — WNBA/NHL/PGA/MMA/CS2 — are ignored). */
 const RW_SPORT: Record<string, Sport> = { NBA: 'nba', MLB: 'mlb', NFL: 'nfl', WNBA: 'wnba', NHL: 'nhl', CFB: 'cfb', CBB: 'cbb' };
 
-/** RotoWire `book` → our ProvidedLine `source` id. PrizePicks/Underdog/Sleeper/Pick6
- *  omitted on purpose — their own direct scrapers own those (and carry payout
- *  multipliers / alternate ladders RotoWire doesn't expose). Sportsbook books (…-sb)
- *  reuse the existing sportsbook source ids registered in providedSources.ts. */
+/** RotoWire `book` → our ProvidedLine `source` id. PrizePicks/Sleeper omitted on
+ *  purpose — their own direct scrapers own those (and carry payout multipliers /
+ *  alternate ladders RotoWire doesn't expose). Sportsbook books (…-sb) reuse the
+ *  existing sportsbook source ids registered in providedSources.ts. */
 const BOOK_SOURCE: Record<string, string> = {
   // DFS pick'em
   rtsports: 'rtsports',
@@ -52,6 +54,15 @@ const BOOK_SOURCE: Record<string, string> = {
   'caesars-sb': 'caesars',
   'hardrock-sb': 'hardrock',
   'betrivers-sb': 'betrivers',
+};
+
+/** Books we scrape directly but fall back to RotoWire for. `oddsType` is the tag that
+ *  book's own scraper gives its plain main line (see payoutVariant.ts), so the rest of
+ *  the site treats a backup line exactly like the real one. */
+const BACKUP_BOOKS: Record<string, { source: string; oddsType: string }> = {
+  underdog: { source: 'underdog', oddsType: 'balanced' },
+  'draftkings-pick6': { source: 'pick6', oddsType: 'standard' },
+  pick6: { source: 'pick6', oddsType: 'standard' },
 };
 
 /** RotoWire `marketName` (category "Game" only) → our StatKey, scoped by sport.
@@ -251,8 +262,9 @@ export function parseRwBody(
     const seen = new Set<string>();
     for (const ln of p.lines ?? []) {
       if (!ln.book) continue;
-      const source = BOOK_SOURCE[ln.book];
-      if (!source || seen.has(source)) continue; // skip PP/UD + unknown books + dup lines
+      const backup = BACKUP_BOOKS[ln.book];
+      const source = backup?.source ?? BOOK_SOURCE[ln.book];
+      if (!source || seen.has(source)) continue; // skip PP/Sleeper + unknown books + dup lines
       const line = typeof ln.line === 'number' ? ln.line : parseFloat(String(ln.line));
       if (!Number.isFinite(line)) continue;
       seen.add(source);
@@ -271,6 +283,7 @@ export function parseRwBody(
         overOdds,
         underOdds,
         gameDate,
+        ...(backup ? { oddsType: backup.oddsType, backup: true } : {}),
       });
     }
   }

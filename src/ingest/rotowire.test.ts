@@ -89,3 +89,17 @@ describe('rotowire price validation', () => {
     expect(real!.under).toBeCloseTo(0.524, 3);
   });
 });
+
+describe('rotowire backup books', () => {
+  it('flags the books we scrape ourselves, tagged as their own main line', () => {
+    const rows = parse(body([{ book: 'underdog' }, { book: 'draftkings-sb', over: -115, under: -105 }]));
+    expect(rows).toHaveLength(2);
+    expect(rows[0]).toMatchObject({ source: 'underdog', oddsType: 'balanced', backup: true });
+    expect(rows[1].source).toBe('draftkings');
+    expect(rows[1].backup).toBeUndefined();
+  });
+
+  it('never emits a book whose direct scraper is authoritative', () => {
+    expect(parse(body([{ book: 'prizepicks' }, { book: 'sleeper' }]))).toHaveLength(0);
+  });
+});

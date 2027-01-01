@@ -123,10 +123,10 @@ schema change can't block the data pull):
 
 The [`ingest.yml`](../.github/workflows/ingest.yml) workflow runs daily and on manual
 dispatch, in order: **NBA → MLB → NFL → schedule**, all writing to
-the prod DB. Each step is best-effort: if the **NBA** step fails with
-`NbaLikelyBlockedError` (stats.nba.com blocking the runner IP), the MLB/NFL/schedule
-steps still run. Re-run the job, or move the NBA pull to a small VPS /
-your machine on a cron.
+the prod DB. Each step is best-effort, so one failing sport doesn't stop the rest.
+stats.nba.com blocks GitHub's runners (`NbaLikelyBlockedError` in the log is expected),
+so the **NBA** step pulls rosters, players and box scores from ESPN instead. To pull from
+stats.nba.com anyway, run `pnpm ingest` from your own machine or a small VPS.
 
 ---
 

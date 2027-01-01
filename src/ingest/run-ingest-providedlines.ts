@@ -16,7 +16,7 @@
 // PROVIDED_LINES_ENABLED=true, so ingesting alone never changes what's rendered.
 import 'dotenv/config';
 import { db } from '../lib/db';
-import { recordIngestRun } from './ingestRun';
+import { recordIngestRun, recordUnit } from './ingestRun';
 import { withDbRetry, isStatementTimeout } from './dbRetry';
 import { fetchPrizePicksLines } from './prizepicks';
 import { fetchUnderdogLines } from './underdog';
@@ -32,6 +32,7 @@ import {
   dedupeUpsertRows,
   buildUpsertChunk,
   writeInShrinkingChunks,
+  selectBackupRows,
   UPSERT_CHUNK,
   RETIRED_SOURCE_TAGS,
   type RowKey,
@@ -42,8 +43,11 @@ import { shouldIngest } from '../lib/seasonWindow';
 import { isPropStat } from '../lib/propStats';
 import { SITE } from '../lib/site';
 import { submitRevalidate } from '../lib/revalidate';
+import { bookAlert, bookJob, BOOK_FEEDS, DOWN_AFTER, type BookFeed } from '../lib/bookHealth';
+import { sourceLabel } from '../lib/providedSources';
+import { postToDiscordWebhook } from '../lib/social/discord';
 
-const SOURCES: Array<{ id: string; fetch: () => Promise<ProvidedLineRow[]> }> = [
+const SOURCES: Array<{ id: BookFeed; fetch: () => Promise<ProvidedLineRow[]> }> = [
   { id: 'prizepicks', fetch: fetchPrizePicksLines },
   { id: 'underdog', fetch: fetchUnderdogLines },
   // Sleeper + DK Pick6 scraped DIRECTLY (not via RotoWire) so we get their exact payout
@@ -51,8 +55,9 @@ const SOURCES: Array<{ id: string; fetch: () => Promise<ProvidedLineRow[]> }> = 
   { id: 'sleeper', fetch: fetchSleeperLines },
   { id: 'pick6', fetch: fetchPick6Lines },
   // RotoWire aggregator — one public, proxy-free call returns rows for the remaining
-  // books (RT Sports + sportsbooks). Each row carries its own `source`; PrizePicks,
-  // Underdog, Sleeper, and Pick6 are excluded there (scraped directly above).
+  // books (RT Sports + sportsbooks). Each row carries its own `source`. It also returns
+  // standard lines for Underdog and Pick6, flagged `backup` and used only while the
+  // direct scraper for that book is down.
   { id: 'rotowire', fetch: fetchRotowireLines },
 ];
 
@@ -74,7 +79,78 @@ async function playerIndex(sport: Sport): Promise<Map<string, number | null>> {
   return map;
 }
 
+interface FeedHistory {
+  /** Consecutive failures before this run. */
+  priorFailures: number;
+  lastGood: Date | null;
+}
+
+/** Each feed's record so far. Best-effort: without it nothing counts as down yet, so
+ *  the run behaves exactly as it did before backups existed. */
+async function feedHistories(): Promise<Map<BookFeed, FeedHistory>> {
+  const out = new Map<BookFeed, FeedHistory>();
+  await pMap(
+    [...BOOK_FEEDS],
+    async (feed) => {
+      try {
+        const job = bookJob(feed);
+        const good = await withDbRetry(
+          () =>
+            db.ingestRun.findFirst({
+              where: { job, status: 'success' },
+              orderBy: { startedAt: 'desc' },
+              select: { startedAt: true },
+            }),
+          `last good ${feed}`,
+        );
+        const priorFailures = await withDbRetry(
+          () =>
+            db.ingestRun.count({
+              where: { job, status: 'failure', ...(good ? { startedAt: { gt: good.startedAt } } : {}) },
+            }),
+          `failures ${feed}`,
+        );
+        out.set(feed, { priorFailures, lastGood: good?.startedAt ?? null });
+      } catch (e) {
+        console.warn(`[providedlines:${feed}] could not read its history: ${(e as Error).message}`);
+      }
+    },
+    3,
+  );
+  return out;
+}
+
+/** Record every feed's result and tell the owner when one goes down or comes back. */
+async function reportFeeds(
+  startedAt: Date,
+  histories: Map<BookFeed, FeedHistory>,
+  results: Map<BookFeed, { error: string | null; rows: number }>,
+): Promise<void> {
+  const alerts: string[] = [];
+  for (const [feed, { error, rows }] of results) {
+    await recordUnit(bookJob(feed), startedAt, { rowsWritten: rows, error });
+    const history = histories.get(feed);
+    if (!history) continue;
+    const label = feed === 'rotowire' ? 'RotoWire (RT Sports + sportsbooks)' : sourceLabel(feed);
+    const alert = bookAlert({ label, ...history, error, backupRows: error === null ? 0 : rows });
+    if (alert) alerts.push(alert);
+  }
+  if (alerts.length === 0) return;
+  for (const a of alerts) console.log(`[providedlines] alert: ${a}`);
+  const webhook = process.env.DISCORD_CONTENT_PACK_WEBHOOK_URL;
+  if (!webhook) {
+    console.warn('[providedlines] DISCORD_CONTENT_PACK_WEBHOOK_URL is not set — alert only logged.');
+    return;
+  }
+  try {
+    await postToDiscordWebhook(webhook, { content: `${alerts.join('\n\n')}\n\n${SITE.url}/status`.slice(0, 2000) });
+  } catch (e) {
+    console.warn(`[providedlines] could not post the alert: ${(e as Error).message}`);
+  }
+}
+
 async function main(): Promise<number> {
+  const startedAt = new Date();
   let rows: ProvidedLineRow[] = [];
   const fetched = new Map<string, number>();
   const failed = new Map<string, string>();
@@ -84,12 +160,16 @@ async function main(): Promise<number> {
   // the boundary (some after the work had actually finished) and every one of those
   // minutes is billed. `allSettled`, not `all`, so one dead book still can't take the
   // others down; the per-source failure bookkeeping below is unchanged.
-  const settled = await Promise.allSettled(SOURCES.map((s) => s.fetch()));
+  const [settled, histories] = await Promise.all([
+    Promise.allSettled(SOURCES.map((s) => s.fetch())),
+    feedHistories(),
+  ]);
   settled.forEach((res, i) => {
     const s = SOURCES[i];
     if (res.status === 'fulfilled') {
-      fetched.set(s.id, res.value.length);
-      console.log(`[providedlines:${s.id}] fetched ${res.value.length} mapped lines`);
+      const own = res.value.filter((r) => !r.backup).length;
+      fetched.set(s.id, own);
+      console.log(`[providedlines:${s.id}] fetched ${own} mapped lines`);
       // Appended in a loop, not `push(...res.value)`: spreading pushes every element
       // onto the argument stack, which caps out around 125k args on this Node before
       // it throws RangeError. A multi-sport board is comfortably under that today, so
@@ -110,6 +190,31 @@ async function main(): Promise<number> {
     `[providedlines] source scoreboard: ` +
       SOURCES.map((s) => `${s.id}=${failed.has(s.id) ? 'FAILED' : (fetched.get(s.id) ?? 0)}`).join(', '),
   );
+
+  // A book whose own scraper has now failed DOWN_AFTER runs in a row takes RotoWire's
+  // lines for it; for every other book those rows are dropped.
+  const down = new Set(
+    [...failed.keys()].filter(
+      (id) => (histories.get(id as BookFeed)?.priorFailures ?? 0) + 1 >= DOWN_AFTER,
+    ),
+  );
+  rows = selectBackupRows(rows, down);
+  const backupRows = new Map<string, number>();
+  for (const r of rows) if (r.backup) backupRows.set(r.source, (backupRows.get(r.source) ?? 0) + 1);
+  for (const [source, n] of backupRows) {
+    console.warn(`[providedlines:${source}] still down — using ${n} standard lines from RotoWire.`);
+  }
+  await reportFeeds(
+    startedAt,
+    histories,
+    new Map(
+      SOURCES.map(({ id }) => {
+        const error = failed.get(id) ?? null;
+        return [id, { error, rows: (error === null ? fetched.get(id) : backupRows.get(id)) ?? 0 }];
+      }),
+    ),
+  );
+
   // Drop off-season sports. The books post season-long futures months out (NFL
   // props in June), and we have no current-season game logs to project them from —
   // so they'd render as a board full of lines with no FireFactor behind them.
@@ -284,7 +389,7 @@ async function main(): Promise<number> {
       `[providedlines] ${failed.size} of ${SOURCES.length} sources failed this run — ` +
         `${[...failed.keys()].join(', ')}. Lines from the rest were still written; a book ` +
         "stays on the site for 3 days after its last good scrape (the board's recency " +
-        'window), so repeated failures here are what silently empty it.',
+        'window). A book that keeps failing alerts Discord and shows on /status.',
     );
   }
 
