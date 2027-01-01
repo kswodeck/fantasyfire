@@ -41,7 +41,7 @@ export interface ProvidedLineRow {
   gameDate: Date;
   /**
    * True when this row came from the RotoWire aggregator for a book we scrape
-   * directly. It lacks that book's payout ladder, so it is only used while the direct
+   * directly. It lacks that book's alternate rungs, so it is only used while the direct
    * scraper is down — see selectBackupRows in providedSync.ts.
    */
   backup?: boolean;

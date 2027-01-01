@@ -82,7 +82,24 @@ function initialKey(name: string): string {
   return w.length < 2 ? w.join(' ') : `${w[0][0]} ${w.slice(1).join(' ')}`;
 }
 
-const fullName = (p: { firstName: string; lastName: string }) => `${p.firstName} ${p.lastName}`.trim();
+/**
+ * The season (start year) an athlete debuted, from ESPN's roster fields.
+ *
+ * `debutYear` is exact but only present for some players. `experience.years` is 0 for a
+ * rookie and otherwise counts the CURRENT season, so a second-year player reads 2, not
+ * 1 (checked against the 2026-27 rosters: Flagg 2, Wembanyama 4, James 24).
+ */
+export function espnDebutYear(
+  a: { debutYear: number | null; experienceYears: number | null },
+  seasonStartYear: number,
+): number | null {
+  if (a.debutYear != null) return a.debutYear;
+  if (a.experienceYears == null) return null;
+  return seasonStartYear - Math.max(0, a.experienceYears - 1);
+}
+
+const fullName = (p: { firstName: string; lastName: string }) =>
+  `${p.firstName} ${p.lastName}`.trim();
 
 function groupBy<T>(items: readonly T[], key: (t: T) => string): Map<string, T[]> {
   const out = new Map<string, T[]>();
@@ -103,7 +120,11 @@ function groupBy<T>(items: readonly T[], key: (t: T) => string): Map<string, T[]
  * player back from overseas looks like a later debut than he had — that direction is
  * "can't tell", never "different".
  */
-function sameDebut(p: NbaDbPlayer, a: NbaAthlete, seasonStartYear: number): boolean | null {
+function sameDebut(
+  p: NbaDbPlayer,
+  a: NbaAthlete,
+  seasonStartYear: number,
+): boolean | null {
   if (p.fromYear == null || a.debutYear == null) return null;
   if (a.debutYear >= seasonStartYear) return p.fromYear === a.debutYear;
   if (Math.abs(p.fromYear - a.debutYear) <= 1) return true;
@@ -111,7 +132,11 @@ function sameDebut(p: NbaDbPlayer, a: NbaAthlete, seasonStartYear: number): bool
 }
 
 /** A rookie and a player who debuted years ago share a name, not an identity. */
-function differentGeneration(p: NbaDbPlayer, a: NbaAthlete, seasonStartYear: number): boolean {
+function differentGeneration(
+  p: NbaDbPlayer,
+  a: NbaAthlete,
+  seasonStartYear: number,
+): boolean {
   return (
     a.debutYear != null &&
     a.debutYear >= seasonStartYear &&
@@ -158,8 +183,14 @@ export function resolveNbaAthletes(
     athleteKey: (a: NbaAthlete) => string | null,
     playerKey: (p: NbaDbPlayer) => string | null,
   ) => {
-    const ps = groupBy(openPlayers().filter((p) => playerKey(p) != null), (p) => playerKey(p)!);
-    const as = groupBy(openAthletes().filter((a) => athleteKey(a) != null), (a) => athleteKey(a)!);
+    const ps = groupBy(
+      openPlayers().filter((p) => playerKey(p) != null),
+      (p) => playerKey(p)!,
+    );
+    const as = groupBy(
+      openAthletes().filter((a) => athleteKey(a) != null),
+      (a) => athleteKey(a)!,
+    );
     for (const [key, list] of as) {
       const candidates = ps.get(key);
       if (list.length !== 1 || candidates?.length !== 1) continue;
@@ -169,11 +200,20 @@ export function resolveNbaAthletes(
       claim(a, p);
     }
   };
-  const withTeam = (x: { firstName: string; lastName: string; teamAbbr: string | null }) =>
-    x.teamAbbr ? `${nbaNameKey(fullName(x))}|${x.teamAbbr}` : null;
+  const withTeam = (x: {
+    firstName: string;
+    lastName: string;
+    teamAbbr: string | null;
+  }) => (x.teamAbbr ? `${nbaNameKey(fullName(x))}|${x.teamAbbr}` : null);
   pass(withTeam, withTeam);
-  pass((a) => nbaNameKey(fullName(a)), (p) => nbaNameKey(fullName(p)));
-  pass((a) => nbaBaseKey(fullName(a)), (p) => nbaBaseKey(fullName(p)));
+  pass(
+    (a) => nbaNameKey(fullName(a)),
+    (p) => nbaNameKey(fullName(p)),
+  );
+  pass(
+    (a) => nbaBaseKey(fullName(a)),
+    (p) => nbaBaseKey(fullName(p)),
+  );
 
   // 5) Short forms ("Nic"/"Nicolas"): initial + surname alone is weak evidence, so it
   // also needs both feeds to agree on when he entered the league.
@@ -221,12 +261,19 @@ export function planAdoptions(
   index: readonly { personId: number; firstName: string; lastName: string }[],
 ): Map<number, number> {
   const known = new Set(players.map((p) => p.externalId));
-  const mine = groupBy(players.filter((p) => p.externalId < 0), (p) => nbaBaseKey(fullName(p)));
-  const theirs = groupBy(index.filter((p) => !known.has(p.personId)), (p) => nbaBaseKey(fullName(p)));
+  const mine = groupBy(
+    players.filter((p) => p.externalId < 0),
+    (p) => nbaBaseKey(fullName(p)),
+  );
+  const theirs = groupBy(
+    index.filter((p) => !known.has(p.personId)),
+    (p) => nbaBaseKey(fullName(p)),
+  );
   const out = new Map<number, number>();
   for (const [key, list] of mine) {
     const candidates = theirs.get(key);
-    if (list.length === 1 && candidates?.length === 1) out.set(list[0].id, candidates[0].personId);
+    if (list.length === 1 && candidates?.length === 1)
+      out.set(list[0].id, candidates[0].personId);
   }
   return out;
 }

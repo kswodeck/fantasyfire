@@ -31,7 +31,12 @@ import {
   type EspnBoxRow,
   type EspnNbaEvent,
 } from './espn';
-import { resolveNbaAthletes, type NbaAthlete, type NbaResolution } from './nbaRoster';
+import {
+  espnDebutYear,
+  resolveNbaAthletes,
+  type NbaAthlete,
+  type NbaResolution,
+} from './nbaRoster';
 
 const DAY_MS = 86_400_000;
 /** Walked every run, and re-UPSERTED so late stat corrections land. */
@@ -75,7 +80,9 @@ export function nbaHeight(h: string | null): string | null {
 /** Completed games + their player lines for a set of dates. A date or game that still
  *  fails after the slow retries is logged and skipped; the daily window comes back to
  *  it on the next few runs. Throws when nothing at all could be read. */
-async function walk(dates: string[]): Promise<{ events: EspnNbaEvent[]; rows: EspnBoxRow[] }> {
+async function walk(
+  dates: string[],
+): Promise<{ events: EspnNbaEvent[]; rows: EspnBoxRow[] }> {
   const events: EspnNbaEvent[] = [];
   const failedDates: string[] = [];
   await pMap(
@@ -120,7 +127,10 @@ async function walk(dates: string[]): Promise<{ events: EspnNbaEvent[]; rows: Es
     async (e) => void rows.push(...(await fetchEspnNbaBoxScore(e))),
     (e) => e.eventId,
   );
-  const lost = [...lostDates, ...lostGames.map((e) => `${e.date} (game ${e.eventId})`)].sort();
+  const lost = [
+    ...lostDates,
+    ...lostGames.map((e) => `${e.date} (game ${e.eventId})`),
+  ].sort();
   if (lost.length > 0) {
     console.warn(
       `[espn] could not read ${lost.join(', ')}. The daily walk covers the last ${WINDOW_DAYS} days; ` +
@@ -154,7 +164,7 @@ async function loadRosters(seasonStartYear: number): Promise<Map<number, RosterA
           firstName: r.firstName,
           lastName: r.lastName,
           teamAbbr: t.abbr,
-          debutYear: r.experienceYears == null ? null : seasonStartYear - r.experienceYears,
+          debutYear: espnDebutYear(r, seasonStartYear),
           bio: r.bio,
         });
       }
@@ -173,13 +183,17 @@ export interface EspnNbaResult {
   skipped: number;
 }
 
-export async function ingestEspnNbaFallback(now: Date = new Date()): Promise<EspnNbaResult> {
+export async function ingestEspnNbaFallback(
+  now: Date = new Date(),
+): Promise<EspnNbaResult> {
   const seasonStartYear = Number(configuredSeason(now).slice(0, 4));
   const seasonStart = `${seasonStartYear}-10-01`;
   const today = etDateIso(now);
   const forced = process.env.INGEST_START_DATE?.trim();
   const windowStart =
-    forced && /^\d{4}-\d{2}-\d{2}$/.test(forced) ? forced : shiftDays(today, -WINDOW_DAYS);
+    forced && /^\d{4}-\d{2}-\d{2}$/.test(forced)
+      ? forced
+      : shiftDays(today, -WINDOW_DAYS);
 
   const teamRows = await db.team.findMany({
     where: { sport: 'nba' },
@@ -200,7 +214,10 @@ export async function ingestEspnNbaFallback(now: Date = new Date()): Promise<Esp
       team: { select: { abbreviation: true } },
     },
   });
-  const players = playerRows.map((p) => ({ ...p, teamAbbr: p.team?.abbreviation ?? null }));
+  const players = playerRows.map((p) => ({
+    ...p,
+    teamAbbr: p.team?.abbreviation ?? null,
+  }));
 
   const roster = await loadRosters(seasonStartYear);
   const { events, rows } = await walk(datesBetween(windowStart, shiftDays(today, -1)));
@@ -249,7 +266,13 @@ export async function ingestEspnNbaFallback(now: Date = new Date()): Promise<Esp
   for (const [athleteId, r] of resolved) {
     if (r.kind === 'match') playerIdByAthlete.set(athleteId, r.playerId);
   }
-  const created = await createPlayers(unseen(), { athletes, roster, rows, players, teamIdByAbbr });
+  const created = await createPlayers(unseen(), {
+    athletes,
+    roster,
+    rows,
+    players,
+    teamIdByAbbr,
+  });
   for (const [athleteId, playerId] of created) playerIdByAthlete.set(athleteId, playerId);
 
   // A player's team is his roster; failing that (waived, or the roster didn't load) the
@@ -286,7 +309,8 @@ export async function ingestEspnNbaFallback(now: Date = new Date()): Promise<Esp
   });
 
   logAmbiguous(resolved, athletes, rows);
-  const skipped = rows.filter((r) => !playerIdByAthlete.has(r.athleteId)).length + unplaced;
+  const skipped =
+    rows.filter((r) => !playerIdByAthlete.has(r.athleteId)).length + unplaced;
   console.log(
     `[espn] ${rows.length} box rows → ${written} stats written, ${skipped} skipped; ` +
       `${created.size} players added, ${moved} moved to a new team`,
@@ -343,7 +367,9 @@ async function createPlayers(
     where: { sport: 'nba', externalId: { in: data.map((d) => d.externalId) } },
     select: { id: true, externalId: true },
   });
-  console.log(`[espn] added ${data.map((d) => `${d.firstName} ${d.lastName}`).join(', ')}`);
+  console.log(
+    `[espn] added ${data.map((d) => `${d.firstName} ${d.lastName}`).join(', ')}`,
+  );
   return new Map(stored.map((p) => [-p.externalId, p.id]));
 }
 
@@ -377,7 +403,9 @@ async function writeStats(
       unplaced++; // not two NBA teams (All-Star, exhibition)
       continue;
     }
-    const [homeTeamId, awayTeamId] = r.isHome ? [teamId, opponentTeamId] : [opponentTeamId, teamId];
+    const [homeTeamId, awayTeamId] = r.isHome
+      ? [teamId, opponentTeamId]
+      : [opponentTeamId, teamId];
     const key = matchupKey({
       date: r.gameDate,
       homeAbbr: r.isHome ? r.teamAbbr : r.opponentAbbr,
@@ -388,24 +416,42 @@ async function writeStats(
   if (placed.length === 0) return { written: 0, unplaced };
 
   const gameDate = (iso: string) => new Date(`${iso}T00:00:00Z`);
-  const firstDate = placed.reduce((min, p) => (p.r.gameDate < min ? p.r.gameDate : min), placed[0].r.gameDate);
+  const firstDate = placed.reduce(
+    (min, p) => (p.r.gameDate < min ? p.r.gameDate : min),
+    placed[0].r.gameDate,
+  );
   const loadGames = async (): Promise<Map<string, number>> => {
     const games = await db.game.findMany({
       where: { sport: 'nba', date: { gte: gameDate(firstDate) } },
-      select: { id: true, externalId: true, date: true, homeTeamId: true, awayTeamId: true },
+      select: {
+        id: true,
+        externalId: true,
+        date: true,
+        homeTeamId: true,
+        awayTeamId: true,
+      },
     });
     const byMatchup = new Map<string, number>();
     // Canonical games last, so they win over an ESPN fill-in for the same matchup.
-    games.sort((a, b) => Number(!a.externalId.startsWith('espn:')) - Number(!b.externalId.startsWith('espn:')));
+    games.sort(
+      (a, b) =>
+        Number(!a.externalId.startsWith('espn:')) -
+        Number(!b.externalId.startsWith('espn:')),
+    );
     for (const g of games) {
-      byMatchup.set(`${g.date.toISOString().slice(0, 10)}|${g.homeTeamId}|${g.awayTeamId}`, g.id);
+      byMatchup.set(
+        `${g.date.toISOString().slice(0, 10)}|${g.homeTeamId}|${g.awayTeamId}`,
+        g.id,
+      );
     }
     return byMatchup;
   };
   const slot = (p: Placed) => `${p.r.gameDate}|${p.homeTeamId}|${p.awayTeamId}`;
 
   let gameIds = await loadGames();
-  const missing = new Map(placed.filter((p) => !gameIds.has(slot(p))).map((p) => [p.key, p]));
+  const missing = new Map(
+    placed.filter((p) => !gameIds.has(slot(p))).map((p) => [p.key, p]),
+  );
   if (missing.size > 0) {
     await db.game.createMany({
       data: [...missing].map(([externalId, p]) => ({

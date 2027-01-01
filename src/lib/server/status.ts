@@ -64,7 +64,7 @@ export interface BookStatus {
   state: BookState;
   /** ISO timestamp of its last successful pull, or null if none is on record. */
   lastGoodAt: string | null;
-  /** Lines the latest run got for it — from RotoWire when `state` is "backup". */
+  /** Lines from its last good pull, or from RotoWire when `state` is "backup". */
   lines: number | null;
 }
 
@@ -98,12 +98,15 @@ async function getBookStatus(): Promise<BookStatus[]> {
   return BOOK_FEEDS.flatMap((feed) => {
     const runs = recent.filter((r) => r.job === bookJob(feed));
     if (runs.length === 0) return [];
+    const state = bookState({ failures: failureStreak(runs), rowsWritten: runs[0].rowsWritten });
+    // Through a blip the site is still showing the last good pull, so count that one.
+    const shown = state === 'live' ? runs.find((r) => r.status === 'success') : runs[0];
     return [
       {
         feed,
-        state: bookState({ failures: failureStreak(runs), rowsWritten: runs[0].rowsWritten }),
+        state,
         lastGoodAt: goodByJob.get(bookJob(feed))?.toISOString() ?? null,
-        lines: runs[0].rowsWritten,
+        lines: shown?.rowsWritten ?? null,
       },
     ];
   });

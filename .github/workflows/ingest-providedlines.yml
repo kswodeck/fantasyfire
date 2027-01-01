@@ -3,7 +3,7 @@ name: Ingest provided lines + injuries (PrizePicks + Underdog + RotoWire + ESPN)
 # Scrapes player-prop lines into the PROD `ProvidedLine` table on a schedule, so the
 # real lines stay fresh WITHOUT a local machine being on (the old Windows task is
 # retired). Sources: PrizePicks, Underdog, Sleeper + DK Pick6 (direct) and RotoWire's
-# public picks aggregator (adds RT Sports + sportsbooks, and standard lines for
+# public picks aggregator (adds RT Sports + sportsbooks, and main lines for
 # Underdog/Pick6 while their own feeds are down). All reach
 # GitHub's runners directly — NO proxy, no residential dependency.
 #

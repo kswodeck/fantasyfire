@@ -64,7 +64,7 @@ const bookLabel = (feed: BookFeed): string =>
 
 const BOOK_STATE: Record<BookState, { tone: 'ok' | 'warn' | 'bad'; text: string }> = {
   live: { tone: 'ok', text: 'Live' },
-  backup: { tone: 'warn', text: 'Standard lines only — payout multipliers unavailable' },
+  backup: { tone: 'warn', text: 'Main lines only, from a backup feed' },
   down: { tone: 'bad', text: 'Unavailable right now' },
 };
 

@@ -8,7 +8,13 @@
 // a feed that keeps failing alerts, shows on /status, and falls back to RotoWire.
 
 /** The feeds the lines ingest reads, by id. RotoWire carries RT Sports + sportsbooks. */
-export const BOOK_FEEDS = ['prizepicks', 'underdog', 'sleeper', 'pick6', 'rotowire'] as const;
+export const BOOK_FEEDS = [
+  'prizepicks',
+  'underdog',
+  'sleeper',
+  'pick6',
+  'rotowire',
+] as const;
 export type BookFeed = (typeof BOOK_FEEDS)[number];
 
 const JOB_PREFIX = 'lines:';
@@ -26,12 +32,15 @@ export const REMIND_EVERY = 24;
 export type BookState =
   /** Last pull worked, or it has only just started failing and stored lines still hold. */
   | 'live'
-  /** Down, but RotoWire's standard lines are filling in (no payout ladders). */
+  /** Down, but RotoWire's main lines are filling in (no alternate rungs). */
   | 'backup'
   /** Down with nothing filling in: its lines age off the site. */
   | 'down';
 
-export function bookState(run: { failures: number; rowsWritten: number | null }): BookState {
+export function bookState(run: {
+  failures: number;
+  rowsWritten: number | null;
+}): BookState {
   if (run.failures < DOWN_AFTER) return 'live';
   return (run.rowsWritten ?? 0) > 0 ? 'backup' : 'down';
 }
@@ -59,14 +68,18 @@ export function bookAlert(feed: {
 }): string | null {
   const { label, priorFailures, error } = feed;
   if (error === null) {
-    return priorFailures >= DOWN_AFTER ? `✅ **${label}** lines are coming in again.` : null;
+    return priorFailures >= DOWN_AFTER
+      ? `✅ **${label}** lines are coming in again.`
+      : null;
   }
   const failures = priorFailures + 1;
   if (failures < DOWN_AFTER || (failures - DOWN_AFTER) % REMIND_EVERY !== 0) return null;
-  const since = feed.lastGood ? ` Last good pull: ${feed.lastGood.toISOString().slice(0, 16).replace('T', ' ')} UTC.` : '';
+  const since = feed.lastGood
+    ? ` Last good pull: ${feed.lastGood.toISOString().slice(0, 16).replace('T', ' ')} UTC.`
+    : '';
   const effect =
     feed.backupRows > 0
-      ? `Showing ${feed.backupRows.toLocaleString('en-US')} standard lines from RotoWire instead, without payout multipliers.`
+      ? `Showing ${feed.backupRows.toLocaleString('en-US')} main lines from RotoWire instead, without the alternate lines.`
       : 'Nothing is filling in, so its lines will drop off the site within 3 days.';
   return `⚠️ **${label}** has failed ${failures} runs in a row. ${effect}${since}\n> ${error.slice(0, 400)}`;
 }

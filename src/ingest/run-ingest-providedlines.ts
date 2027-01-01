@@ -56,7 +56,7 @@ const SOURCES: Array<{ id: BookFeed; fetch: () => Promise<ProvidedLineRow[]> }> 
   { id: 'pick6', fetch: fetchPick6Lines },
   // RotoWire aggregator — one public, proxy-free call returns rows for the remaining
   // books (RT Sports + sportsbooks). Each row carries its own `source`. It also returns
-  // standard lines for Underdog and Pick6, flagged `backup` and used only while the
+  // main lines for Underdog and Pick6, flagged `backup` and used only while the
   // direct scraper for that book is down.
   { id: 'rotowire', fetch: fetchRotowireLines },
 ];
@@ -202,7 +202,7 @@ async function main(): Promise<number> {
   const backupRows = new Map<string, number>();
   for (const r of rows) if (r.backup) backupRows.set(r.source, (backupRows.get(r.source) ?? 0) + 1);
   for (const [source, n] of backupRows) {
-    console.warn(`[providedlines:${source}] still down — using ${n} standard lines from RotoWire.`);
+    console.warn(`[providedlines:${source}] still down — using ${n} main lines from RotoWire.`);
   }
   await reportFeeds(
     startedAt,

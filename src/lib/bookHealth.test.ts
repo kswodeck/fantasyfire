@@ -1,10 +1,17 @@
 import { describe, it, expect } from 'vitest';
-import { bookAlert, bookState, DOWN_AFTER, failureStreak, REMIND_EVERY } from './bookHealth';
+import {
+  bookAlert,
+  bookState,
+  DOWN_AFTER,
+  failureStreak,
+  REMIND_EVERY,
+} from './bookHealth';
 
 const base = { label: 'Underdog', error: 'HTTP 426', backupRows: 0, lastGood: null };
 
 describe('failureStreak', () => {
-  const runs = (s: string) => [...s].map((c) => ({ status: c === '.' ? 'success' : 'failure' }));
+  const runs = (s: string) =>
+    [...s].map((c) => ({ status: c === '.' ? 'success' : 'failure' }));
   it('counts failures since the last success, newest first', () => {
     expect(failureStreak(runs('.xx'))).toBe(0);
     expect(failureStreak(runs('xx.x'))).toBe(2);
@@ -26,21 +33,26 @@ describe('bookState', () => {
 
 describe('bookAlert', () => {
   it('stays quiet through a blip, then fires once', () => {
-    const fired = Array.from({ length: DOWN_AFTER + 3 }, (_, prior) =>
-      bookAlert({ ...base, priorFailures: prior }) !== null,
+    const fired = Array.from(
+      { length: DOWN_AFTER + 3 },
+      (_, prior) => bookAlert({ ...base, priorFailures: prior }) !== null,
     );
     expect(fired).toEqual([false, false, true, false, false, false]);
   });
   it('reminds while the book stays down', () => {
-    expect(bookAlert({ ...base, priorFailures: DOWN_AFTER - 1 + REMIND_EVERY })).not.toBeNull();
+    expect(
+      bookAlert({ ...base, priorFailures: DOWN_AFTER - 1 + REMIND_EVERY }),
+    ).not.toBeNull();
   });
   it('says what visitors see, either way', () => {
     const prior = { ...base, priorFailures: DOWN_AFTER - 1 };
     expect(bookAlert(prior)).toContain('drop off the site');
-    expect(bookAlert({ ...prior, backupRows: 1234 })).toContain('1,234 standard lines');
+    expect(bookAlert({ ...prior, backupRows: 1234 })).toContain('1,234 main lines');
   });
   it('announces recovery only from a real outage', () => {
-    expect(bookAlert({ ...base, error: null, priorFailures: DOWN_AFTER })).toContain('again');
+    expect(bookAlert({ ...base, error: null, priorFailures: DOWN_AFTER })).toContain(
+      'again',
+    );
     expect(bookAlert({ ...base, error: null, priorFailures: 1 })).toBeNull();
   });
 });

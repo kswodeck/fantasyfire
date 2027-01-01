@@ -120,6 +120,7 @@ interface RosterAthlete {
   weight?: number;
   college?: { name?: string };
   experience?: { years?: number };
+  debutYear?: number;
   draft?: { year?: number; round?: number; selection?: number };
 }
 interface RosterApi {
@@ -133,8 +134,11 @@ export interface EspnRosterEntry {
   athleteId: number;
   firstName: string;
   lastName: string;
-  /** Completed seasons of service (0 = rookie); null when the feed omits it. */
+  /** 0 for a rookie; afterwards it counts the current season too (a second-year player
+   *  reads 2). Null when the feed omits it. */
   experienceYears: number | null;
+  /** First season, which ESPN only fills in for some players. */
+  debutYear: number | null;
   bio: EspnBio;
 }
 
@@ -149,6 +153,7 @@ export async function getEspnRoster(path: string, teamExternalId: number): Promi
       athleteId: Number(a.id),
       ...splitName(a.displayName, a.firstName, a.lastName),
       experienceYears: years,
+      debutYear: a.debutYear ?? null,
       bio: {
         position: a.position?.abbreviation ?? null,
         jersey: a.jersey ?? null,

@@ -120,8 +120,8 @@ export function droughtFailure(
 /**
  * Keep aggregator rows only for books whose own scraper is down.
  *
- * Not for a book that merely blipped: RotoWire has the standard line and no payout
- * ladder, and a full board of those is authoritative (see staleRows), so one rate-limited
+ * Not for a book that merely blipped: RotoWire has the main line and none of the
+ * alternates, and a full board of those is authoritative (see staleRows), so one rate-limited
  * run would delete the demons, goblins and alternates stored half an hour earlier.
  */
 export function selectBackupRows<T extends { source: string; backup?: boolean }>(

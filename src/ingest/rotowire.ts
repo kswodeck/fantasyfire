@@ -11,7 +11,7 @@
 // Rock/BetRivers).
 //
 // PrizePicks and Sleeper are skipped: their own clients scrape them directly and carry
-// the payout multipliers + alternate-line ladders RotoWire doesn't expose. So do
+// the full alternate-line ladders RotoWire doesn't expose. So do
 // Underdog's and DraftKings Pick6's — but both of those have stayed down for weeks at a
 // time, so their rows are emitted flagged `backup`, and the runner uses them only while
 // the direct scraper is down (selectBackupRows). Each remaining book fans out to its own
@@ -58,11 +58,14 @@ const BOOK_SOURCE: Record<string, string> = {
 
 /** Books we scrape directly but fall back to RotoWire for. `oddsType` is the tag that
  *  book's own scraper gives its plain main line (see payoutVariant.ts), so the rest of
- *  the site treats a backup line exactly like the real one. */
-const BACKUP_BOOKS: Record<string, { source: string; oddsType: string }> = {
-  underdog: { source: 'underdog', oddsType: 'balanced' },
-  'draftkings-pick6': { source: 'pick6', oddsType: 'standard' },
-  pick6: { source: 'pick6', oddsType: 'standard' },
+ *  the site treats a backup line exactly like the real one.
+ *
+ *  Underdog's rows carry its real price and payout multiplier per side. Pick6's do not:
+ *  RotoWire puts a placeholder -137/-137 on every line, so those prices are dropped and
+ *  the line stores the same way pick6.ts stores a plain rung. Neither has alternates. */
+const BACKUP_BOOKS: Record<string, { source: string; oddsType: string; priced: boolean }> = {
+  underdog: { source: 'underdog', oddsType: 'balanced', priced: true },
+  pick6: { source: 'pick6', oddsType: 'standard', priced: false },
 };
 
 /** RotoWire `marketName` (category "Game" only) → our StatKey, scoped by sport.
@@ -107,6 +110,7 @@ const RW_MARKET_MAP: Record<Sport, Record<string, StatKey>> = {
     'Passing Yards': 'passYds',
     'Passing Touchdowns': 'passTds',
     Completions: 'passCmp',
+    'Pass Completions': 'passCmp',
     'Pass Attempts': 'passAtt',
     'Interceptions Thrown': 'ints',
     'Rushing Yards': 'rushYds',
@@ -133,7 +137,7 @@ const RW_MARKET_MAP: Record<Sport, Record<string, StatKey>> = {
     'Offensive Rebounds': 'oreb',
     'Defensive Rebounds': 'dreb',
   },
-  // Best-guess NHL market names (off-season) — verify in season.
+  // NHL names seen live, plus best-guess spellings for the rest.
   nhl: {
     'Shots on Goal': 'sog',
     Points: 'pts',
@@ -143,7 +147,9 @@ const RW_MARKET_MAP: Record<Sport, Record<string, StatKey>> = {
     'Blocked Shots': 'blocked',
     'Faceoffs Won': 'fow',
     Saves: 'saves',
+    'Goalie Saves': 'saves',
     'Goals Against': 'ga',
+    'Goals Allowed': 'ga',
   },
   // RotoWire's soccer feed mixes competitions — not ingested for MLS.
   mls: {},
@@ -152,6 +158,7 @@ const RW_MARKET_MAP: Record<Sport, Record<string, StatKey>> = {
     'Passing Yards': 'passYds',
     'Passing Touchdowns': 'passTds',
     Completions: 'passCmp',
+    'Pass Completions': 'passCmp',
     'Pass Attempts': 'passAtt',
     'Interceptions Thrown': 'ints',
     'Rushing Yards': 'rushYds',
@@ -167,6 +174,9 @@ const RW_MARKET_MAP: Record<Sport, Record<string, StatKey>> = {
     Assists: 'ast',
     '3PT Made': 'fg3m',
     'PTS+REB+AST': 'pra',
+    'PTS+REB': 'pr',
+    'PTS+AST': 'pa',
+    'REB+AST': 'ra',
     Steals: 'stl',
     Blocks: 'blk',
     Turnovers: 'tov',
@@ -192,6 +202,8 @@ interface RwLine {
   book?: string;
   over?: number | null;
   under?: number | null;
+  /** Payout multiplier per side — Underdog only. */
+  overMultiplier?: number | null;
   line?: number | string;
 }
 interface RwProp {
@@ -268,9 +280,10 @@ export function parseRwBody(
       const line = typeof ln.line === 'number' ? ln.line : parseFloat(String(ln.line));
       if (!Number.isFinite(line)) continue;
       seen.add(source);
-      const overOdds = americanOrNull(ln.over);
-      const underOdds = americanOrNull(ln.under);
-      if ((ln.over != null && overOdds === null) || (ln.under != null && underOdds === null)) {
+      const priced = backup?.priced !== false;
+      const overOdds = priced ? americanOrNull(ln.over) : null;
+      const underOdds = priced ? americanOrNull(ln.under) : null;
+      if (priced && ((ln.over != null && overOdds === null) || (ln.under != null && underOdds === null))) {
         nonAmerican.set(source, (nonAmerican.get(source) ?? 0) + 1);
       }
       out.push({
@@ -283,7 +296,13 @@ export function parseRwBody(
         overOdds,
         underOdds,
         gameDate,
-        ...(backup ? { oddsType: backup.oddsType, backup: true } : {}),
+        ...(backup
+          ? {
+              oddsType: backup.oddsType,
+              multiplier: priced && typeof ln.overMultiplier === 'number' ? ln.overMultiplier : null,
+              backup: true,
+            }
+          : {}),
       });
     }
   }

@@ -1,5 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import {
+  espnDebutYear,
   nbaBaseKey,
   nbaNameKey,
   planAdoptions,
@@ -14,12 +15,27 @@ let nextId = 1;
 function player(name: string, over: Partial<NbaDbPlayer> = {}): NbaDbPlayer {
   const [firstName, ...rest] = name.split(' ');
   const id = nextId++;
-  return { id, externalId: 1_600_000 + id, firstName, lastName: rest.join(' '), fromYear: 2020, teamAbbr: null, ...over };
+  return {
+    id,
+    externalId: 1_600_000 + id,
+    firstName,
+    lastName: rest.join(' '),
+    fromYear: 2020,
+    teamAbbr: null,
+    ...over,
+  };
 }
 let nextAthlete = 4_000_000;
 function athlete(name: string, over: Partial<NbaAthlete> = {}): NbaAthlete {
   const [firstName, ...rest] = name.split(' ');
-  return { athleteId: nextAthlete++, firstName, lastName: rest.join(' '), teamAbbr: null, debutYear: 2020, ...over };
+  return {
+    athleteId: nextAthlete++,
+    firstName,
+    lastName: rest.join(' '),
+    teamAbbr: null,
+    debutYear: 2020,
+    ...over,
+  };
 }
 const resolve = (a: NbaAthlete[], p: NbaDbPlayer[]) => resolveNbaAthletes(a, p, SEASON);
 
@@ -37,6 +53,21 @@ describe('name keys', () => {
   });
 });
 
+describe('espnDebutYear', () => {
+  const debut = (experienceYears: number | null, debutYear: number | null = null) =>
+    espnDebutYear({ experienceYears, debutYear }, SEASON);
+  it('reads 0 as a rookie and counts the current season after that', () => {
+    expect(debut(0)).toBe(2026);
+    expect(debut(2)).toBe(2025); // Cooper Flagg
+    expect(debut(4)).toBe(2023); // Victor Wembanyama
+    expect(debut(24)).toBe(2003); // LeBron James
+  });
+  it('prefers the exact year when ESPN gives one', () => {
+    expect(debut(9, 2016)).toBe(2016);
+    expect(debut(null)).toBeNull();
+  });
+});
+
 describe('resolveNbaAthletes', () => {
   it('follows a player to his new team', () => {
     const p = player('LeBron James', { teamAbbr: 'LAL' });
@@ -46,7 +77,9 @@ describe('resolveNbaAthletes', () => {
 
   it('creates a rookie nobody has seen', () => {
     const a = athlete('AJ Dybantsa', { debutYear: SEASON });
-    expect(resolve([a], [player('Anthony Davis')]).get(a.athleteId)).toEqual({ kind: 'create' });
+    expect(resolve([a], [player('Anthony Davis')]).get(a.athleteId)).toEqual({
+      kind: 'create',
+    });
   });
 
   it('matches by id once a player has been created from ESPN', () => {
@@ -77,7 +110,10 @@ describe('resolveNbaAthletes', () => {
     const atl = player('Jalen Johnson', { teamAbbr: 'ATL' });
     const sac = player('Jalen Johnson', { teamAbbr: 'SAC' });
     const known = athlete('Jalen Johnson', { teamAbbr: 'ATL' });
-    expect(resolve([known], [atl, sac]).get(known.athleteId)).toEqual({ kind: 'match', playerId: atl.id });
+    expect(resolve([known], [atl, sac]).get(known.athleteId)).toEqual({
+      kind: 'match',
+      playerId: atl.id,
+    });
     const moved = athlete('Jalen Johnson', { teamAbbr: 'BOS' });
     expect(resolve([moved], [atl, sac]).get(moved.athleteId)?.kind).toBe('ambiguous');
   });
@@ -131,7 +167,10 @@ describe('resolveNbaAthletes', () => {
 describe('planAdoptions', () => {
   it('gives an ESPN-created row its real PERSON_ID', () => {
     const p = player('AJ Dybantsa', { externalId: -5_100_000 });
-    const out = planAdoptions([p], [{ personId: 1_643_000, firstName: 'AJ', lastName: 'Dybantsa' }]);
+    const out = planAdoptions(
+      [p],
+      [{ personId: 1_643_000, firstName: 'AJ', lastName: 'Dybantsa' }],
+    );
     expect(out).toEqual(new Map([[p.id, 1_643_000]]));
   });
   it('leaves canonical rows, taken ids and namesakes alone', () => {
