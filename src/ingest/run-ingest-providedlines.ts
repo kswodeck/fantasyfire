@@ -26,16 +26,18 @@ import { fetchRotowireLines } from './rotowire';
 import { pMap } from './mlb';
 import type { ProvidedLineRow } from './providedTypes';
 import {
-  staleRows,
   normalizeClubName,
   droughtFailure,
   dedupeUpsertRows,
   buildUpsertChunk,
   writeInShrinkingChunks,
   selectBackupRows,
+  planSync,
+  statKey,
   UPSERT_CHUNK,
   RETIRED_SOURCE_TAGS,
-  type RowKey,
+  type StoredRow,
+  type UpsertRow,
 } from './providedSync';
 import { normalizeName } from '../lib/slate';
 import { SPORT_LIST, type Sport } from '../lib/sports';
@@ -43,6 +45,7 @@ import { shouldIngest } from '../lib/seasonWindow';
 import { isPropStat } from '../lib/propStats';
 import { SITE } from '../lib/site';
 import { submitRevalidate } from '../lib/revalidate';
+import { refreshBoards } from './boardRefresh';
 import { bookAlert, bookJob, BOOK_FEEDS, DOWN_AFTER, type BookFeed } from '../lib/bookHealth';
 import { sourceLabel } from '../lib/providedSources';
 import { postToDiscordWebhook } from '../lib/social/discord';
@@ -60,6 +63,10 @@ const SOURCES: Array<{ id: BookFeed; fetch: () => Promise<ProvidedLineRow[]> }> 
   // direct scraper for that book is down.
   { id: 'rotowire', fetch: fetchRotowireLines },
 ];
+
+/** How long after its start a game still explains a pulled line. The runs are up to seven
+ *  hours apart in the morning, and a long ballgame or overtime can pass four. */
+const GAME_WINDOW_MS = 12 * 60 * 60 * 1000;
 
 /** name → playerId for a sport, with collisions collapsed to null so we never guess. */
 async function playerIndex(sport: Sport): Promise<Map<string, number | null>> {
@@ -304,10 +311,13 @@ async function main(): Promise<number> {
     });
   }
 
-  // Which player+stat lines actually MOVED this run — computed against the current
-  // rows BEFORE we overwrite them, so on-demand revalidation touches only the pages
-  // whose number changed (the whole point: don't regenerate identical HTML).
-  const changed = await changedPlayerStats(resolved);
+  // Compare the scrape with what is stored BEFORE writing, so the run touches only the
+  // lines that changed: most are identical from one scrape to the next. See planSync.
+  const board = dedupeUpsertRows(resolved);
+  const collapsed = resolved.length - board.length;
+  const storedBySport = await storedLines(board);
+  const plan = planSync(board, storedBySport);
+  const toWrite = plan.write;
 
   // BULK upsert. Prisma has no multi-row upsert, so this was one `providedLine
   // .upsert()` per line — a round trip each, run in waves of 20 against a remote
@@ -323,8 +333,6 @@ async function main(): Promise<number> {
   // Deduped last-wins before writing — see dedupeUpsertRows for why Postgres makes
   // that mandatory rather than cosmetic. The SQL assembly is pure and unit-tested in
   // providedSync.ts; only the execution loop lives here.
-  const toWrite = dedupeUpsertRows(resolved);
-  const collapsed = resolved.length - toWrite.length;
   const fetchedAt = new Date();
   // Connection blips are retried inside each write; a statement TIMEOUT falls through
   // withDbRetry untouched and is handled by the loop, which re-sends the same rows as
@@ -352,20 +360,20 @@ async function main(): Promise<number> {
   }
 
   // Authoritative sync: a successful scrape returns a source's ENTIRE current board for
-  // a slate, so any stored row for that (source, sport, gameDate) we did NOT just write
-  // is a line the book no longer offers — dropped (scratch, news, board tightening) or
+  // a slate, so any stored row for that (source, sport, gameDate) the scrape did NOT
+  // return is a line the book no longer offers — dropped (scratch, news, board tightening) or
   // re-classified under a different oddsType — and is deleted so the site stops showing
   // it. We only touch slates we actually fetched (a failed source contributes no rows →
   // no deletes), and a suspiciously thin slate falls back to the narrow
   // re-classification-only prune (see providedSync.ts), so a half-broken scraper can't
   // erase a valid board.
-  // Deduped rows, deliberately — not `resolved`. staleRows() switches from the narrow
-  // thin-board prune to the destructive authoritative one at AUTHORITATIVE_MIN_ROWS
-  // written rows, so counting the same rung twice could carry a genuinely thin board
+  // Planned from the deduped rows, deliberately — not `resolved`. staleRows() switches
+  // from the narrow thin-board prune to the destructive authoritative one at
+  // AUTHORITATIVE_MIN_ROWS rows, so counting the same rung twice could carry a genuinely thin board
   // over that line and let it delete every stored row it failed to re-fetch — the
   // exact "half-broken scraper erases a valid board" case the threshold exists to
   // stop. The distinct-key count is the honest board size.
-  const pruned = await pruneStaleRows(toWrite);
+  const pruned = await removeStaleRows(plan.remove);
 
   // Retired tag vocabularies (see RETIRED_SOURCE_TAGS): rows tagged with a kind a
   // source's scraper no longer emits are definitionally stale, and the slate-scoped
@@ -376,7 +384,8 @@ async function main(): Promise<number> {
 
   const summary = [...perSource.entries()].map(([s, n]) => `${s}=${n}`).join(', ');
   console.log(
-    `[providedlines] upserted ${toWrite.length} (${summary}); ${unmatched} skipped; ${clubRejected} non-MLS soccer row(s) club-gated; ` +
+    `[providedlines] ${board.length} lines on the board (${summary}): wrote ${toWrite.length}, ` +
+      `${board.length - toWrite.length} unchanged; ${unmatched} skipped; ${clubRejected} non-MLS soccer row(s) club-gated; ` +
       `${collapsed} duplicate key(s) collapsed; ${pruned.removed} stale + ${retired.removed} retired-tag row(s) removed.`,
   );
   // A PARTIAL failure is loud but not fatal. These books rate-limit and blip
@@ -393,14 +402,11 @@ async function main(): Promise<number> {
     );
   }
 
-  // Revalidate the changed pages — best-effort, only when the site actually shows
-  // these lines (PROVIDED_LINES_ENABLED). Removed lines count as changes too: the
-  // player page's static HTML must stop showing a rung the book pulled.
-  for (const key of pruned.changedKeys) changed.add(key);
-  for (const key of retired.changedKeys) changed.add(key);
-  await revalidateChanged(changed);
+  await refreshSite(plan.moved, new Set([...pruned.changedKeys, ...retired.changedKeys]));
 
-  return toWrite.length;
+  // Every line now on the board, not just the ones written: /status reports this, and a
+  // run that found nothing new is still a healthy run.
+  return board.length;
 }
 
 /** Delete rows whose oddsType a source's scraper has retired (RETIRED_SOURCE_TAGS).
@@ -436,163 +442,92 @@ async function sweepRetiredTags(): Promise<{ removed: number; changedKeys: Set<s
   );
   for (const stale of perSource) {
     if (!stale) continue;
-    for (const r of stale) changedKeys.add(`${r.sport}|${r.playerId}|${r.stat}`);
+    for (const r of stale) changedKeys.add(statKey(r));
     removed += stale.length;
   }
   return { removed, changedKeys };
 }
 
 /**
- * Delete the stored rows of each fetched slate that this run proved stale — the
- * decision logic lives in providedSync.ts (pure, unit-tested): full boards sync
- * authoritatively, thin boards only prune re-classifications. Best-effort per
- * slate; a failure is logged, never fatal. Returns the count plus the
- * `${sport}|${playerId}|${stat}` keys of removed rows for revalidation.
+ * The stored lines for the sports and game days just scraped, one query per sport. A
+ * sport that could not be read is left out of the map (see planSync).
  */
-async function pruneStaleRows(
-  resolved: Array<{
-    sport: Sport;
-    playerId: number;
-    stat: string;
-    source: string;
-    gameDate: Date;
-    line: number;
-    oddsType: string;
-  }>,
-): Promise<{ removed: number; changedKeys: Set<string> }> {
-  const changedKeys = new Set<string>();
-  if (resolved.length === 0) return { removed: 0, changedKeys };
-
-  // Group this run's writes per slate (source, sport, gameDate).
-  const writtenBySlate = new Map<string, RowKey[]>();
-  const slates = new Map<string, { source: string; sport: Sport; gameDate: Date }>();
-  for (const d of resolved) {
-    const slate = `${d.source}|${d.sport}|${d.gameDate.getTime()}`;
-    if (!slates.has(slate)) slates.set(slate, { source: d.source, sport: d.sport, gameDate: d.gameDate });
-    let written = writtenBySlate.get(slate);
-    if (!written) writtenBySlate.set(slate, (written = []));
-    written.push({ playerId: d.playerId, stat: d.stat, line: d.line, oddsType: d.oddsType });
+async function storedLines(board: readonly UpsertRow[]): Promise<Map<string, StoredRow[]>> {
+  const days = new Map<string, Set<number>>();
+  for (const r of board) {
+    const sportDays = days.get(r.sport) ?? new Set<number>();
+    days.set(r.sport, sportDays.add(r.gameDate.getTime()));
   }
-
-  // Slates are independent, so they are swept with bounded concurrency rather than
-  // one after another. A full evening can span ~5 sources × 8 sports × a few game
-  // days — well over a hundred serial scan+delete round trips, all of them waiting
-  // on network rather than work. The cap keeps us from opening more pooler
-  // connections than the transaction pooler will hand out; each slate keeps its own
-  // try/catch so one bad slate still cannot fail the run.
-  let removed = 0;
-  const perSlate = await pMap(
-    [...slates.entries()],
-    async ([slate, { source, sport, gameDate }]) => {
+  const out = new Map<string, StoredRow[]>();
+  await pMap(
+    [...days],
+    async ([sport, times]) => {
       try {
-        const existing = await withDbRetry(
-          () =>
-            db.providedLine.findMany({
-              where: { source, sport, gameDate },
-              select: { id: true, playerId: true, stat: true, line: true, oddsType: true },
-            }),
-          `stale scan ${slate}`,
-        );
-        const stale = staleRows(existing, writtenBySlate.get(slate)!);
-        const staleIds = stale.map((e) => e.id);
-        for (let i = 0; i < staleIds.length; i += 200) {
-          const chunk = staleIds.slice(i, i + 200);
+        out.set(
+          sport,
           await withDbRetry(
-            () => db.providedLine.deleteMany({ where: { id: { in: chunk } } }),
-            `stale delete ${slate}`,
-          );
-        }
-        return { stale, sport, count: staleIds.length };
+            () =>
+              db.providedLine.findMany({
+                where: { sport, gameDate: { in: [...times].map((t) => new Date(t)) } },
+                omit: { fetchedAt: true },
+              }),
+            `stored lines ${sport}`,
+          ),
+        );
       } catch (e) {
-        console.warn(`[providedlines] stale prune failed for ${slate}: ${(e as Error).message}`);
-        return null;
+        console.warn(
+          `[providedlines] could not read the stored ${sport} lines, so all of them are ` +
+            `written and none removed this run: ${(e as Error).message}`,
+        );
       }
     },
-    6,
+    4,
   );
-  for (const r of perSlate) {
-    if (!r) continue;
-    for (const e of r.stale) changedKeys.add(`${r.sport}|${e.playerId}|${e.stat}`);
-    removed += r.count;
-  }
+  return out;
+}
+
+/**
+ * Delete the stored rows this run proved stale (planned in providedSync.ts: full boards
+ * sync authoritatively, thin boards only drop re-classifications). Best-effort per
+ * batch; a failure is logged, never fatal. Returns the count plus the statKey of each
+ * removed row for revalidation.
+ */
+async function removeStaleRows(
+  stale: readonly StoredRow[],
+): Promise<{ removed: number; changedKeys: Set<string> }> {
+  const changedKeys = new Set<string>();
+  let removed = 0;
+  const batches: StoredRow[][] = [];
+  for (let i = 0; i < stale.length; i += 500) batches.push(stale.slice(i, i + 500));
+  await pMap(
+    batches,
+    async (batch) => {
+      try {
+        await withDbRetry(
+          () => db.providedLine.deleteMany({ where: { id: { in: batch.map((r) => r.id) } } }),
+          `stale delete ${batch.length} rows`,
+        );
+        for (const r of batch) changedKeys.add(statKey(r));
+        removed += batch.length;
+      } catch (e) {
+        console.warn(`[providedlines] stale delete failed for ${batch.length} rows: ${(e as Error).message}`);
+      }
+    },
+    4,
+  );
   return { removed, changedKeys };
 }
 
 /**
- * Set of `${sport}|${playerId}|${stat}` whose line/odds differ from what's already
- * stored (or are brand new). Reads existing rows once for the sports + game days in
- * play; `fetchedAt` is ignored (it always moves). Best-effort: a read failure just
- * means we revalidate nothing rather than failing the run.
+ * Tell the site what to rebuild: the boards of every sport whose lines changed, and the
+ * pages of every player whose own line moved or was pulled.
+ *
+ * Except a line pulled because the game STARTED. Every book drops a game's props at
+ * kickoff, so an evening's games used to refresh thousands of pages that had nothing new
+ * to say. Those keep the closing line until their own timer or the next slate's lines.
  */
-async function changedPlayerStats(
-  resolved: Array<{
-    sport: Sport;
-    playerId: number;
-    stat: string;
-    source: string;
-    gameDate: Date;
-    line: number;
-    oddsType: string;
-    overOdds: number | null;
-    underOdds: number | null;
-  }>,
-): Promise<Set<string>> {
-  const changed = new Set<string>();
-  if (resolved.length === 0) return changed;
-
-  // Include `line` + `oddsType` (the unique key's tail) so each variant rung is
-  // compared to its own prior value; a page is flagged changed if any rung moved.
-  const keyOf = (x: {
-    sport: string;
-    playerId: number;
-    stat: string;
-    source: string;
-    gameDate: Date;
-    line: number;
-    oddsType: string;
-  }) => `${x.sport}|${x.playerId}|${x.stat}|${x.source}|${x.gameDate.getTime()}|${x.line}|${x.oddsType}`;
-
-  // Odds micro-jiggle almost every scrape (a -110 drifting to -112), which — because
-  // the key above already pins line+oddsType — was the dominant source of on-demand
-  // ISR-write churn: nearly every active prop re-flagged every 15 min. Bucket odds to
-  // ~10¢ so only a MATERIAL move (which actually shifts the de-vigged breakeven / +EV
-  // panel) re-flags a page, while trivial jiggle no longer forces a rewrite. Line
-  // moves are unaffected — a moved line is a brand-new key and flags via `!p` below.
-  const oddsBucket = (o: number | null): number | null =>
-    o == null ? null : Math.round(o / 10) * 10;
-
-  try {
-    const sports = [...new Set(resolved.map((d) => d.sport))];
-    const gameDates = [...new Set(resolved.map((d) => d.gameDate.getTime()))].map((t) => new Date(t));
-    const existing = await withDbRetry(
-      () =>
-        db.providedLine.findMany({
-          where: { sport: { in: sports }, gameDate: { in: gameDates } },
-          select: { sport: true, playerId: true, stat: true, source: true, gameDate: true, line: true, oddsType: true, overOdds: true, underOdds: true },
-        }),
-      'providedLine.findMany(existing)',
-    );
-    const prev = new Map(existing.map((e) => [keyOf(e), e] as const));
-
-    for (const d of resolved) {
-      const p = prev.get(keyOf(d));
-      if (
-        !p ||
-        oddsBucket(p.overOdds ?? null) !== oddsBucket(d.overOdds) ||
-        oddsBucket(p.underOdds ?? null) !== oddsBucket(d.underOdds)
-      ) {
-        changed.add(`${d.sport}|${d.playerId}|${d.stat}`);
-      }
-    }
-  } catch (e) {
-    console.warn('[providedlines] change detection failed (skipping revalidate):', (e as Error).message);
-    return new Set();
-  }
-  return changed;
-}
-
-/** POST the changed player/stat paths to the site's on-demand revalidation route. */
-async function revalidateChanged(changed: Set<string>): Promise<void> {
+async function refreshSite(moved: ReadonlySet<string>, pulled: ReadonlySet<string>): Promise<void> {
+  const changed = new Set([...moved, ...pulled]);
   if (changed.size === 0) return;
   // Only meaningful when the site renders these lines; otherwise revalidating would
   // just burn ISR Writes regenerating pages that show our daily computed line.
@@ -601,34 +536,64 @@ async function revalidateChanged(changed: Set<string>): Promise<void> {
     return;
   }
 
+  await refreshBoards([...new Set([...changed].map((k) => k.split('|')[0] as Sport))], 'providedlines');
+
   try {
     const ids = [...new Set([...changed].map((k) => Number(k.split('|')[1])))];
-    const players = await withDbRetry(
-      () => db.player.findMany({ where: { id: { in: ids } }, select: { id: true, slug: true } }),
-      'player slugs for revalidate',
-    );
-    const slugById = new Map(players.map((p) => [p.id, p.slug] as const));
+    const [players, started] = await Promise.all([
+      withDbRetry(
+        () =>
+          db.player.findMany({
+            where: { id: { in: ids } },
+            select: { id: true, slug: true, teamId: true },
+          }),
+        'player slugs for revalidate',
+      ),
+      teamsPlayingNow(),
+    ]);
+    const byId = new Map(players.map((p) => [p.id, p] as const));
 
     const paths = new Set<string>();
+    let closed = 0;
     for (const key of changed) {
       const [sport, idStr, stat] = key.split('|');
-      const slug = slugById.get(Number(idStr));
-      if (!slug) continue;
-      paths.add(`/${sport}/${slug}`); // player page (default view)
-      if (isPropStat(sport as Sport, stat)) paths.add(`/${sport}/${slug}/${stat}`); // per-stat page
+      const player = byId.get(Number(idStr));
+      if (!player) continue;
+      if (!moved.has(key) && player.teamId != null && started.has(player.teamId)) {
+        closed++;
+        continue;
+      }
+      paths.add(`/${sport}/${player.slug}`); // player page (default view)
+      if (isPropStat(sport as Sport, stat)) paths.add(`/${sport}/${player.slug}/${stat}`); // per-stat page
     }
+    const kept = closed ? ` ${closed} more closed at game time, pages left alone.` : '';
 
     const result = await submitRevalidate([...paths], SITE.url);
     if (result.skippedReason) {
-      console.log(`[providedlines] revalidate skipped: ${result.skippedReason} (${paths.size} paths).`);
+      console.log(`[providedlines] revalidate skipped: ${result.skippedReason} (${paths.size} paths).${kept}`);
     } else if (result.ok) {
-      console.log(`[providedlines] revalidated ${result.submitted} paths (${changed.size} lines moved).`);
+      console.log(
+        `[providedlines] revalidated ${result.submitted} paths (${changed.size - closed} lines moved).${kept}`,
+      );
     } else {
       console.warn(`[providedlines] revalidate not accepted (HTTP ${result.status}, ${paths.size} paths).`);
     }
   } catch (e) {
     console.warn('[providedlines] revalidate error (non-fatal):', (e as Error).message);
   }
+}
+
+/** Teams whose game has started and is still being played, or only just ended. */
+async function teamsPlayingNow(now: Date = new Date()): Promise<Set<number>> {
+  const games = await withDbRetry(
+    () =>
+      db.scheduledGame.findMany({
+        where: { startTime: { gt: new Date(now.getTime() - GAME_WINDOW_MS), lte: now } },
+        select: { homeTeamId: true, awayTeamId: true },
+      }),
+    'games in progress',
+  );
+  return new Set(games.flatMap((g) => [g.homeTeamId, g.awayTeamId]));
 }
 
 recordIngestRun('providedlines', main)

@@ -1,15 +1,15 @@
 'use client';
 
 import type { Sport } from '@/lib/sports';
-import type { BoardRow, TonightGame } from '@/lib/types';
+import type { BookBoard } from '@/lib/bookBoard';
+import type { TonightGame } from '@/lib/types';
 import { FilterableBoard } from './FilterableBoard';
 import { SourceSelector } from './SourceSelector';
 import { BoardPayoutControls } from './BoardPayoutControls';
 import { useBoardPayoutFilter } from './useBoardPayoutFilter';
 import { GamePicker, useGameFilter } from './GamePicker';
-import { useSourced } from './useSourced';
-import { bestVariantScore } from '@/lib/payoutVariant';
-import { FIREFACTOR_TIER_CUTOFFS } from '@/lib/stats';
+import { useBookBoard } from './useBookBoard';
+import { BookBoardStatus } from './BookBoardStatus';
 import { useSelectedSlate } from './SelectedSlateProvider';
 import { SlateSwitch } from './SlateSwitch';
 
@@ -18,44 +18,30 @@ import { SlateSwitch } from './SlateSwitch';
  * games) shows a condensed, clickable matchups strip and filters the board to the
  * teams playing — click one or more games to narrow to those matchups (none = the
  * whole slate); toggle off for every active player. Book selection comes from the
- * shared selector (persisted across pages). Works with or without real book lines.
+ * shared selector (persisted across pages); the page ships one book and the others load
+ * when picked. Works with or without real book lines.
  */
 export function BoardExplorer({
   sport,
-  boardsBySource,
-  sources,
-  defaultSource,
-  medianRows,
+  board,
   games,
   slateWord,
   slateDate,
 }: {
   sport: Sport;
-  boardsBySource: Record<string, BoardRow[]>;
-  sources: string[];
-  defaultSource: string;
-  /** Fallback board vs our median line when no book lines are ingested. */
-  medianRows: BoardRow[];
+  board: BookBoard;
   games: TonightGame[];
   /** "Today" for daily sports, "This week" for NFL. */
   slateWord: string;
   slateDate: string | null;
 }) {
-  // Keep rows where SOME line (shown or any scored rung) reaches at least a faint
-  // read — chance-floored single digits are "almost certainly not" territory and
-  // would flood the board with noise. This is also what makes a book "live": pass it
-  // to useSourced so a book whose every row is below the bar is never offered or
-  // auto-selected (it would render an empty board under its own name).
-  const readable = (r: BoardRow) =>
-    bestVariantScore(r.fireScore.score, r.variants) >= FIREFACTOR_TIER_CUTOFFS.none;
-  const sourced = useSourced(boardsBySource, sources, defaultSource, readable);
-  const hasSources = sourced.liveSources.length > 0;
+  const book = useBookBoard(sport, board);
   // No book has a readable row (a scrape gap, or a board of pure Passes) — fall back
   // to the median-line board rather than an empty page, and say so below. Covers "no
   // books at ALL" too: a row never says whose number it is, so without the caption the
   // vanishing selector is the only hint that the board switched to our own lines.
-  const rows = (hasSources ? sourced.rows : medianRows).filter(readable);
-  const usingMedian = !hasSources && rows.length > 0;
+  const rows = book.source === null ? board.medianRows : book.rows;
+  const usingMedian = book.source === null && rows.length > 0;
 
   const hasSlate = games.length > 0;
   const { mode, setMode } = useSelectedSlate();
@@ -101,13 +87,9 @@ export function BoardExplorer({
               label={`${slateWord} only`}
             />
           )}
-          {hasSources && (
+          {book.source !== null && (
             <span className="ml-auto">
-              <SourceSelector
-                sources={sourced.liveSources}
-                value={sourced.source}
-                onChange={sourced.setSource}
-              />
+              <SourceSelector sources={board.sources} value={book.source} onChange={book.setSource} />
             </span>
           )}
         </div>
@@ -117,7 +99,7 @@ export function BoardExplorer({
           <GamePicker sport={sport} games={games} slateDate={slateDate} filter={gameFilter} />
         )}
 
-        {hasSources && (payout.kindOptions.length >= 2 || payout.hasMult) && (
+        {book.source !== null && (payout.kindOptions.length >= 2 || payout.hasMult) && (
           <BoardPayoutControls filter={payout} />
         )}
       </div>
@@ -145,7 +127,9 @@ export function BoardExplorer({
         </p>
       )}
 
-      {filteredRows.length === 0 ? (
+      {book.source !== null && book.status !== 'ready' ? (
+        <BookBoardStatus source={book.source} status={book.status} onRetry={book.retry} />
+      ) : filteredRows.length === 0 ? (
         <p role="status" className="rounded-xl border border-line bg-surface p-6 text-center text-sm text-muted">
           {allStarted
             ? 'Every game today has already started. Use Choose games above to include one, or switch off the slate filter for all players.'
@@ -155,10 +139,10 @@ export function BoardExplorer({
         </p>
       ) : (
         <FilterableBoard
-          key={`${sourced.source}-${effectiveMode}`}
+          key={`${book.source}-${effectiveMode}`}
           sport={sport}
           rows={filteredRows}
-          source={hasSources ? sourced.source : undefined}
+          source={book.source ?? undefined}
           initialLines={payout.initialLines}
           initialVisible={20}
         />

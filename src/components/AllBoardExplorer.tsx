@@ -1,17 +1,16 @@
 'use client';
 
 import { useMemo, useState } from 'react';
-import type { BoardRow } from '@/lib/types';
 import { BoardTable } from './BoardTable';
 import { SourceSelector } from './SourceSelector';
 import { BoardPayoutControls } from './BoardPayoutControls';
 import { useBoardPayoutFilter } from './useBoardPayoutFilter';
-import { useSourced } from './useSourced';
+import { useBookBoard } from './useBookBoard';
+import { BookBoardStatus } from './BookBoardStatus';
 import { useSelectedSlate } from './SelectedSlateProvider';
 import { SlateSwitch } from './SlateSwitch';
 import type { LeanFilter } from './useListFilter';
-import { bestVariantScore } from '@/lib/payoutVariant';
-import { FIREFACTOR_TIER_CUTOFFS } from '@/lib/stats';
+import type { BookBoard } from '@/lib/bookBoard';
 import { normalizeName } from '@/lib/slate';
 
 const STEP = 25;
@@ -19,35 +18,22 @@ const STEP = 25;
 /**
  * The cross-sport ("All Sports") Heat Check board: every active league's reads merged
  * and ranked together by FireFactor, with a per-row league chip. Keeps the shared book
- * selector (a book just contributes the sports it lists), the site-synced "Today only"
+ * selector (a book just contributes the sports it lists; the page ships one book and the
+ * others load when picked), the site-synced "Today only"
  * switch (each row checks its own sport's slate), the payout-variant filter
  * (PrizePicks demons/goblins, Underdog alternates + multiplier range), and a lean
  * (Over / Under) select. Name search + "show more" only — team/position filters are
  * sport-specific, so they live on the per-sport pages.
  */
 export function AllBoardExplorer({
-  boardsBySource,
-  sources,
-  defaultSource,
-  medianRows,
+  board,
   todayTeamsBySport = {},
 }: {
-  boardsBySource: Record<string, BoardRow[]>;
-  sources: string[];
-  defaultSource: string;
-  medianRows: BoardRow[];
+  board: BookBoard;
   /** Teams on each sport's current slate (today; this week for NFL). */
   todayTeamsBySport?: Record<string, string[]>;
 }) {
-  // Keep rows where SOME line (shown or any scored rung) reaches at least a faint
-  // read — chance-floored single digits are "almost certainly not" territory and
-  // would flood the board with noise. This is also what makes a book "live": pass it
-  // to useSourced so a book whose every row is below the bar is never offered or
-  // auto-selected (it would render an empty board under its own name).
-  const readable = (r: BoardRow) =>
-    bestVariantScore(r.fireScore.score, r.variants) >= FIREFACTOR_TIER_CUTOFFS.none;
-  const sourced = useSourced(boardsBySource, sources, defaultSource, readable);
-  const hasSources = sourced.liveSources.length > 0;
+  const book = useBookBoard('all', board);
   // No book has a readable row (all off-slate, all Passes, or a scrape gap) — show the
   // median-line board rather than an empty page, and say so below. Same substitution
   // the home cards make per league, for the same reason: our own line is a real read.
@@ -56,8 +42,8 @@ export function AllBoardExplorer({
   // A row never says whose number it is, so the selector disappearing was the only
   // signal that the whole board had switched from a book's lines to ours — which
   // reads as the site quietly changing its mind rather than a stated substitution.
-  const rows = (hasSources ? sourced.rows : medianRows).filter(readable);
-  const usingMedian = !hasSources && rows.length > 0;
+  const rows = book.source === null ? board.medianRows : book.rows;
+  const usingMedian = book.source === null && rows.length > 0;
 
   // "Today only" (site-synced, default on) — a row is on the slate when its player's
   // team appears under its OWN sport's slate teams. No slate data → always all.
@@ -108,12 +94,8 @@ export function AllBoardExplorer({
         ) : (
           <span />
         )}
-        {hasSources && (
-          <SourceSelector
-            sources={sourced.liveSources}
-            value={sourced.source}
-            onChange={sourced.setSource}
-          />
+        {book.source !== null && (
+          <SourceSelector sources={board.sources} value={book.source} onChange={book.setSource} />
         )}
       </div>
 
@@ -144,7 +126,7 @@ export function AllBoardExplorer({
         </select>
       </div>
 
-      {hasSources && (payout.kindOptions.length >= 2 || payout.hasMult) && (
+      {book.source !== null && (payout.kindOptions.length >= 2 || payout.hasMult) && (
         <div className="mb-4">
           <BoardPayoutControls filter={payout} />
         </div>
@@ -159,7 +141,9 @@ export function AllBoardExplorer({
         </p>
       )}
 
-      {filtered.length === 0 ? (
+      {book.source !== null && book.status !== 'ready' ? (
+        <BookBoardStatus source={book.source} status={book.status} onRetry={book.retry} />
+      ) : filtered.length === 0 ? (
         <p role="status" className="rounded-xl border border-line bg-surface p-6 text-center text-sm text-muted">
           {/* Never a bare "nothing matches" — say which of the three it is, since the
               reader can act on the first two and only wait out the third. */}
@@ -173,7 +157,7 @@ export function AllBoardExplorer({
         <>
           <BoardTable
             rows={shown}
-            source={hasSources ? sourced.source : undefined}
+            source={book.source ?? undefined}
             initialLines={payout.initialLines}
             showSport
           />

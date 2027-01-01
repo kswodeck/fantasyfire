@@ -7,7 +7,7 @@ import type { BookFeed, BookState } from '@/lib/bookHealth';
 import { sourceLabel } from '@/lib/providedSources';
 import { formatIsoDate } from '@/lib/format';
 
-// 10 min — the ingest cadence this page reports on is 15 min, so sub-10-min
+// 10 min — the lines job this page reports on runs every 15 min at most, so sub-10-min
 // freshness buys nothing but extra regenerations.
 export const revalidate = 600;
 

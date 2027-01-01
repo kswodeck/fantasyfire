@@ -4,7 +4,8 @@
 // the ingest pipeline (running on GitHub Actions) after it writes new lines. This
 // is the "only regenerate when something changed" lever: instead of every page
 // regenerating on a timer (and re-emitting identical HTML — the ISR Writes that blew
-// past the Vercel limit), only the exact player/stat paths that moved get rebuilt.
+// past the Vercel limit), only what moved gets rebuilt: the exact player/stat `paths`,
+// and the `boards` of the sports whose lines changed.
 //
 // Secured by a shared secret (REVALIDATE_SECRET). If the secret is unset the route
 // is disabled (503) so a misconfigured deploy can't be poked, and the ingest's
@@ -12,6 +13,8 @@
 import type { NextRequest } from 'next/server';
 import { revalidatePath } from 'next/cache';
 import { z } from 'zod';
+import { revalidateBoards } from '@/lib/server/boardTag';
+import { SPORT_LIST } from '@/lib/sports';
 
 export const dynamic = 'force-dynamic';
 
@@ -21,9 +24,12 @@ export const dynamic = 'force-dynamic';
 // (`//host`), traversal (`..`), and anything exotic.
 const PATH_RE = /^\/[A-Za-z0-9]+(?:\/[A-Za-z0-9-]+){0,3}$/;
 
-const bodySchema = z.object({
-  paths: z.array(z.string().regex(PATH_RE)).min(1).max(5000),
-});
+const bodySchema = z
+  .object({
+    paths: z.array(z.string().regex(PATH_RE)).min(1).max(5000).optional(),
+    boards: z.array(z.enum(SPORT_LIST)).min(1).optional(),
+  })
+  .refine((b) => b.paths || b.boards);
 
 export async function POST(request: NextRequest): Promise<Response> {
   const secret = process.env.REVALIDATE_SECRET;
@@ -44,11 +50,13 @@ export async function POST(request: NextRequest): Promise<Response> {
 
   const parsed = bodySchema.safeParse(json);
   if (!parsed.success) {
-    return Response.json({ error: 'invalid paths' }, { status: 400 });
+    return Response.json({ error: 'invalid paths or boards' }, { status: 400 });
   }
 
-  const paths = [...new Set(parsed.data.paths)];
+  const paths = new Set(parsed.data.paths);
   for (const path of paths) revalidatePath(path);
+  const boards = new Set(parsed.data.boards);
+  revalidateBoards(boards);
 
-  return Response.json({ revalidated: paths.length });
+  return Response.json({ revalidated: paths.size + boards.size });
 }

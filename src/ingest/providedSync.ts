@@ -176,6 +176,95 @@ export function dedupeUpsertRows<T extends UpsertRow>(rows: readonly T[]): T[] {
   return [...byKey.values()];
 }
 
+/** A stored line: every column a write supplies, plus its id. */
+export interface StoredRow extends UpsertRow {
+  id: number;
+}
+
+/** (source, sport, game day): the unit a scrape returns whole. */
+const slateOf = (r: UpsertRow): string => `${r.source}|${r.sport}|${r.gameDate.getTime()}`;
+
+/** `${sport}|${playerId}|${stat}`, the unit a player page is refreshed by. */
+export const statKey = (r: { sport: string; playerId: number; stat: string }): string =>
+  `${r.sport}|${r.playerId}|${r.stat}`;
+
+/**
+ * Odds rounded to 10 cents. Books nudge a -110 to a -112 on almost every scrape; that
+ * is stored, but it is not worth rebuilding a page for.
+ */
+const oddsBucket = (o: number | null): number | null => (o == null ? null : Math.round(o / 10) * 10);
+
+export interface SyncPlan<T extends UpsertRow> {
+  /** New rows and rows whose odds or multiplier differ from what is stored. */
+  write: T[];
+  /** Stored rows the books no longer offer. */
+  remove: StoredRow[];
+  /** statKey of every player/stat whose line or odds moved enough to show. */
+  moved: Set<string>;
+}
+
+/**
+ * What one run has to change in the database, given the lines it scraped (`rows`,
+ * already deduped) and the stored lines for the same sports and game days.
+ *
+ * Skipping identical rows means `fetchedAt` is when a line last CHANGED, and readers
+ * use it to decide which of two rungs is newer. That is safe on a full board, where
+ * every rung the book dropped is deleted. A THIN board keeps its dropped rungs (see
+ * staleRows), so there every row is written: otherwise a line that moved 20.5 -> 21.5
+ * -> 20.5 would leave 21.5 looking like the newer one.
+ *
+ * `storedBySport` has no entry for a sport whose stored lines could not be read. Its
+ * rows are all written and nothing is removed: the next run catches up.
+ */
+export function planSync<T extends UpsertRow>(
+  rows: readonly T[],
+  storedBySport: ReadonlyMap<string, readonly StoredRow[]>,
+): SyncPlan<T> {
+  const scraped = new Map<string, T[]>();
+  for (const r of rows) {
+    const slate = scraped.get(slateOf(r));
+    if (slate) slate.push(r);
+    else scraped.set(slateOf(r), [r]);
+  }
+  const storedBySlate = new Map<string, StoredRow[]>();
+  const storedByKey = new Map<string, StoredRow>();
+  for (const stored of storedBySport.values()) {
+    for (const r of stored) {
+      storedByKey.set(upsertKey(r), r);
+      const slate = storedBySlate.get(slateOf(r));
+      if (slate) slate.push(r);
+      else storedBySlate.set(slateOf(r), [r]);
+    }
+  }
+
+  const write: T[] = [];
+  const remove: StoredRow[] = [];
+  const moved = new Set<string>();
+  for (const [slate, board] of scraped) {
+    const known = storedBySport.has(board[0].sport);
+    const thin = board.length < AUTHORITATIVE_MIN_ROWS;
+    for (const r of board) {
+      const prev = storedByKey.get(upsertKey(r));
+      if (
+        known &&
+        (!prev ||
+          oddsBucket(prev.overOdds) !== oddsBucket(r.overOdds) ||
+          oddsBucket(prev.underOdds) !== oddsBucket(r.underOdds))
+      ) {
+        moved.add(statKey(r));
+      }
+      const same =
+        prev !== undefined &&
+        prev.overOdds === r.overOdds &&
+        prev.underOdds === r.underOdds &&
+        prev.multiplier === r.multiplier;
+      if (!same || thin) write.push(r);
+    }
+    if (known) remove.push(...staleRows(storedBySlate.get(slate) ?? [], board));
+  }
+  return { write, remove, moved };
+}
+
 /** Bound params per row; `fetchedAt` is $1 and shared by every tuple. */
 export const UPSERT_COLS = 10;
 

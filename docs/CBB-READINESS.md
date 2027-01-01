@@ -61,7 +61,7 @@ pnpm ingest:cbb          # box scores → Player/Game/PlayerGameStat
 pnpm schedule            # upcoming slate
 
 # 2. Pull book lines and READ THE PER-SOURCE COUNTS in the log line:
-#    "[providedlines] upserted N (prizepicks=.., underdog=.., …)"
+#    "[providedlines] N lines on the board (prizepicks=.., underdog=.., …): wrote …"
 #    A source at 0 for CBB while its board clearly has CBB props = a stat-map miss.
 pnpm ingest:providedlines
 

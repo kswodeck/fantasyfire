@@ -5,10 +5,10 @@ import { SportSelect } from '@/components/SportSelect';
 import { AllBoardExplorer } from '@/components/AllBoardExplorer';
 import { getAllSportsBoard } from '@/lib/server/allSports';
 import { AllSportsNav } from '@/components/AllSportsNav';
-import { DEFAULT_PROVIDED_SOURCE } from '@/lib/providedSources';
-import type { AllSportsBoard } from '@/lib/server/allSports';
+import { tagBoard } from '@/lib/server/boardTag';
 
-export const revalidate = 900; // 15 min — matches the per-sport Heat Check cadence
+// Rebuilt when any sport's lines change (see tagBoard); 6h is only the fallback.
+export const revalidate = 21600;
 
 export const metadata: Metadata = {
   title: 'Heat Check — Player Props Ranked by FireFactor',
@@ -19,24 +19,8 @@ export const metadata: Metadata = {
 };
 
 export default async function AllBoardPage() {
-  let data: AllSportsBoard = {
-    boardsBySource: {},
-    sources: [],
-    medianRows: [],
-    todayTeamsBySport: {},
-    anyUpcoming: false,
-  };
-  try {
-    data = await getAllSportsBoard();
-  } catch {
-    // DB unavailable — render the empty state.
-  }
-  const { boardsBySource, sources, medianRows, todayTeamsBySport, anyUpcoming } = data;
-  const initialSource = sources.includes(DEFAULT_PROVIDED_SOURCE)
-    ? DEFAULT_PROVIDED_SOURCE
-    : (sources[0] ?? DEFAULT_PROVIDED_SOURCE);
-  const hasBoard =
-    Object.values(boardsBySource).some((r) => r.length > 0) || medianRows.length > 0;
+  await tagBoard('all');
+  const { board, hasBoard, todayTeamsBySport, anyUpcoming } = await getAllSportsBoard();
 
   return (
     <div className="mx-auto w-full max-w-3xl px-2 py-8 sm:px-4">
@@ -68,13 +52,7 @@ export default async function AllBoardPage() {
         </p>
       ) : (
         <div className="mt-6">
-          <AllBoardExplorer
-            boardsBySource={boardsBySource}
-            sources={sources}
-            defaultSource={initialSource}
-            medianRows={medianRows}
-            todayTeamsBySport={todayTeamsBySport}
-          />
+          <AllBoardExplorer board={board} todayTeamsBySport={todayTeamsBySport} />
         </div>
       )}
 

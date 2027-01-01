@@ -13,6 +13,8 @@ import type { StatKey } from '@/lib/stats';
 import type { ProvidedVariant } from '@/lib/types';
 import { DEFAULT_PROVIDED_SOURCE, orderSources } from '@/lib/providedSources';
 import { pickRepresentative, isNormalKind, effectiveOddsType } from '@/lib/payoutVariant';
+import { etDateIso } from '@/lib/social/schedule';
+import { orRetrySoon } from '@/lib/server/boardTag';
 
 /** Master switch. Anything other than "true" keeps the feature inert. */
 export function providedLinesEnabled(): boolean {
@@ -40,24 +42,28 @@ function recentCutoff(days: number = RECENT_WINDOW_DAYS, now: Date = new Date())
  * groupBy, not findMany({ distinct }): Prisma applies `distinct` IN MEMORY, so that
  * fetched every recent line row (thousands) just to dedupe a handful of book names —
  * Sentry's slow "ProvidedLine ... OFFSET" query. groupBy dedupes in Postgres.
- * (Deliberately NOT cross-request cached: the 15-min boards need it fresh, and any
- * shared TTL under 24h would shorten the player pages' ISR — see sharedCache.ts.)
+ * (Deliberately NOT cross-request cached: a board rebuilt because its lines changed
+ * needs it fresh, and any shared TTL under 24h would shorten the player pages' ISR —
+ * see sharedCache.ts.)
  */
 export const getAvailableSources = cache(async (sport: Sport): Promise<string[]> => {
   if (!providedLinesEnabled()) return [];
   // Fail safe: a missing table (flag enabled before the migration runs) or a DB
   // hiccup must degrade to "no books" (computed lines), never 500 a page.
-  try {
-    const rows = await db.providedLine.groupBy({
+  const rows = await orRetrySoon(
+    db.providedLine.groupBy({
       by: ['source'],
       where: { sport, gameDate: { gte: recentCutoff() } },
-    });
-    return orderSources(rows.map((r) => r.source));
-  } catch (e) {
-    console.warn('[providedLines] getAvailableSources failed; treating as none:', e instanceof Error ? e.message : e);
-    return [];
-  }
+    }),
+    [],
+  );
+  return orderSources(rows.map((r) => r.source));
 });
+
+/** Ladders are handed out in line order. When two rungs are equally good to show first,
+ *  the earlier one wins (pickRepresentative), and that must not depend on which row
+ *  happened to be written last, or the board and the player page could disagree. */
+const byLine = (a: ProvidedVariant, b: ProvidedVariant) => a.line - b.line;
 
 /**
  * One source's variant ladder (every rung — PrizePicks demon/goblin, Underdog
@@ -109,7 +115,7 @@ export async function getProvidedVariants(
         out[at] = variant;
       }
     }
-    return out;
+    return out.sort(byLine);
   } catch (e) {
     console.warn('[providedLines] getProvidedVariants failed:', e instanceof Error ? e.message : e);
     return [];
@@ -224,130 +230,211 @@ export async function getProvidedQuotesBySource(
   }
 }
 
+/** Every book's line at each rung it prices, per `${playerId}:${stat}`. */
+export type QuoteMap = Map<string, { line: number; overOdds: number; underOdds: number }[]>;
+/** One book's ladder (every rung it offers) per `${playerId}:${stat}`. */
+export type VariantMap = Map<string, ProvidedVariant[]>;
+
+/** The columns both readers below need, newest first. */
+const LINE_SELECT = {
+  playerId: true,
+  stat: true,
+  source: true,
+  line: true,
+  oddsType: true,
+  multiplier: true,
+  overOdds: true,
+  underOdds: true,
+  gameDate: true,
+} as const;
+type LineRow = {
+  playerId: number;
+  stat: string;
+  source: string;
+  line: number;
+  oddsType: string;
+  multiplier: number | null;
+  overOdds: number | null;
+  underOdds: number | null;
+  gameDate: Date;
+};
+const NEWEST_FIRST = [{ gameDate: 'desc' as const }, { fetchedAt: 'desc' as const }];
+
 /**
- * Batched TWO-SIDED book quotes per `${playerId}:${stat}` — every book's latest
- * (line, over/under American odds) at EACH line it quotes — the raw input for
- * MARKET-IMPLIED variant breakevens (a sportsbook quoting a demon/goblin rung's
- * exact line reveals its fair probability once de-vigged). Latest quote per
- * (book, line), so a book posting alternate lines contributes a quote at every
- * rung it prices — which rung gets a market bar must not depend on fetch order.
- * Books that post no odds (DFS pick'em) never appear. Empty when the feature is
- * off.
+ * TWO-SIDED book quotes per `${playerId}:${stat}` — every book's latest (line,
+ * over/under American odds) at EACH line it quotes — the raw input for MARKET-IMPLIED
+ * variant breakevens (a sportsbook quoting a demon/goblin rung's exact line reveals its
+ * fair probability once de-vigged). Latest quote per (book, line), so a book posting
+ * alternate lines contributes a quote at every rung it prices — which rung gets a
+ * market bar must not depend on fetch order. Books that post no odds (DFS pick'em)
+ * never appear.
  *
  * This is the ONE quote set every FireFactor surface resolves payout breakevens
  * from (resolvedBreakeven) — the board and the player page must read the same
  * bar for the same rung, or the same line shows two different scores.
  */
-export async function getBookQuoteMap(
-  sport: Sport,
-  playerIds: number[],
-): Promise<Map<string, { line: number; overOdds: number; underOdds: number }[]>> {
-  const map = new Map<string, { line: number; overOdds: number; underOdds: number }[]>();
-  if (!providedLinesEnabled() || playerIds.length === 0) return map;
-  try {
-    const rows = await db.providedLine.findMany({
-      where: {
-        sport,
-        playerId: { in: playerIds },
-        gameDate: { gte: recentCutoff() },
-        overOdds: { not: null },
-        underOdds: { not: null },
-      },
-      orderBy: [{ gameDate: 'desc' }, { fetchedAt: 'desc' }],
-      select: { playerId: true, stat: true, source: true, line: true, overOdds: true, underOdds: true },
-    });
-    const seen = new Set<string>(); // `${key}|${source}|${line}` — newest per book per line
-    for (const r of rows) {
-      const key = `${r.playerId}:${r.stat}`;
-      const bookKey = `${key}|${r.source}|${r.line}`;
-      if (seen.has(bookKey)) continue;
-      seen.add(bookKey);
-      let arr = map.get(key);
-      if (!arr) {
-        arr = [];
-        map.set(key, arr);
-      }
-      arr.push({ line: r.line, overOdds: r.overOdds!, underOdds: r.underOdds! });
+function collectQuotes(rows: readonly LineRow[]): QuoteMap {
+  const map: QuoteMap = new Map();
+  const seen = new Set<string>(); // `${key}|${source}|${line}` — newest per book per line
+  for (const r of rows) {
+    if (r.overOdds == null || r.underOdds == null) continue;
+    const key = `${r.playerId}:${r.stat}`;
+    const bookKey = `${key}|${r.source}|${r.line}`;
+    if (seen.has(bookKey)) continue;
+    seen.add(bookKey);
+    let arr = map.get(key);
+    if (!arr) {
+      arr = [];
+      map.set(key, arr);
     }
+    arr.push({ line: r.line, overOdds: r.overOdds, underOdds: r.underOdds });
+  }
+  return map;
+}
+
+/**
+ * Each book's ladders from newest-first rows: source → `${playerId}:${stat}` → every
+ * rung (PrizePicks demon/goblin, Underdog alternate). Each key is restricted to that
+ * book's newest slate day, deduped to one rung per line (newest wins).
+ */
+function collectVariants(rows: readonly LineRow[]): Map<string, VariantMap> {
+  const bySource = new Map<string, VariantMap>();
+  const dayByKey = new Map<string, number>(); // `${source}|${key}` → newest slate day epoch
+  for (const r of rows) {
+    const key = `${r.playerId}:${r.stat}`;
+    const dayKey = `${r.source}|${key}`;
+    const d = r.gameDate.getTime();
+    const chosen = dayByKey.get(dayKey);
+    if (chosen === undefined) dayByKey.set(dayKey, d); // rows are newest-first → newest slate
+    else if (d !== chosen) continue; // skip older-slate rungs
+    let map = bySource.get(r.source);
+    if (!map) bySource.set(r.source, (map = new Map()));
+    let arr = map.get(key);
+    if (!arr) {
+      arr = [];
+      map.set(key, arr);
+    }
+    // Same effectiveOddsType normalization as getProvidedVariants — the board
+    // and the player page must classify a rung identically.
+    const oddsType = effectiveOddsType(r) ?? r.oddsType;
+    const variant: ProvidedVariant = {
+      source: r.source,
+      line: r.line,
+      oddsType,
+      multiplier: r.multiplier,
+      overOdds: r.overOdds,
+      underOdds: r.underOdds,
+    };
+    // One rung per line (the UI selects rungs by line); a NORMAL rung beats a
+    // variant sharing its number — see getProvidedVariants.
+    const at = arr.findIndex((v) => v.line === r.line);
+    if (at === -1) arr.push(variant);
+    else if (isNormalKind(oddsType) && !isNormalKind(arr[at].oddsType)) arr[at] = variant;
+  }
+  for (const map of bySource.values()) for (const ladder of map.values()) ladder.sort(byLine);
+  return bySource;
+}
+
+export interface BoardLines {
+  /** Each book's ladders. A book with nothing for these players has no entry. */
+  ladders: Map<string, VariantMap>;
+  quotes: QuoteMap;
+}
+
+/**
+ * Everything a board needs about its players' lines, for EVERY book, from one query.
+ * The boards used to ask once per book and then read the same rows again for the
+ * quotes. Empty when the feature is off.
+ */
+export async function getBoardLines(sport: Sport, playerIds: number[]): Promise<BoardLines> {
+  if (!providedLinesEnabled() || playerIds.length === 0) {
+    return { ladders: new Map(), quotes: new Map() };
+  }
+  const rows = await orRetrySoon(
+    db.providedLine.findMany({
+      where: { sport, playerId: { in: playerIds }, gameDate: { gte: recentCutoff() } },
+      orderBy: NEWEST_FIRST,
+      select: LINE_SELECT,
+    }),
+    [],
+  );
+  return { ladders: collectVariants(rows), quotes: collectQuotes(rows) };
+}
+
+/** One or a few players' quotes, on their own (see collectQuotes). */
+export async function getBookQuoteMap(sport: Sport, playerIds: number[]): Promise<QuoteMap> {
+  if (!providedLinesEnabled() || playerIds.length === 0) return new Map();
+  try {
+    return collectQuotes(
+      await db.providedLine.findMany({
+        where: {
+          sport,
+          playerId: { in: playerIds },
+          gameDate: { gte: recentCutoff() },
+          overOdds: { not: null },
+          underOdds: { not: null },
+        },
+        orderBy: NEWEST_FIRST,
+        select: LINE_SELECT,
+      }),
+    );
   } catch (e) {
     console.warn('[providedLines] getBookQuoteMap failed; treating as none:', e instanceof Error ? e.message : e);
+    return new Map();
   }
-  return map;
+}
+
+/** One player's lines on one game day: a row of getLinedPlayerIds' count. */
+export interface LinedDay {
+  playerId: number;
+  gameDate: Date;
+  lines: number;
 }
 
 /**
- * Batched variant ladders for a set of players from a SPECIFIC source, keyed
- * `${playerId}:${stat}` → every rung (PrizePicks demon/goblin, Underdog alternate).
- * One query for the whole board scan; empty map when the feature is off. Each key is
- * restricted to its newest slate day, deduped to one rung per line (newest fetch wins).
+ * Order players for a board that may not fit them all: whoever has a line for the
+ * soonest slate still to come first, then the most-offered. A player whose only lines
+ * are from a past day comes last.
  */
-export async function getProvidedVariantMap(
-  sport: Sport,
-  playerIds: number[],
-  source: string = DEFAULT_PROVIDED_SOURCE,
-): Promise<Map<string, ProvidedVariant[]>> {
-  const map = new Map<string, ProvidedVariant[]>();
-  if (!providedLinesEnabled() || playerIds.length === 0) return map;
-
-  try {
-    const rows = await db.providedLine.findMany({
-      where: { sport, source, playerId: { in: playerIds }, gameDate: { gte: recentCutoff() } },
-      orderBy: [{ gameDate: 'desc' }, { fetchedAt: 'desc' }],
-      select: { playerId: true, stat: true, line: true, oddsType: true, multiplier: true, overOdds: true, underOdds: true, gameDate: true },
-    });
-    const dayByKey = new Map<string, number>(); // key → newest slate day epoch
-    for (const r of rows) {
-      const key = `${r.playerId}:${r.stat}`;
-      const d = r.gameDate.getTime();
-      const chosen = dayByKey.get(key);
-      if (chosen === undefined) dayByKey.set(key, d); // rows are newest-first → newest slate
-      else if (d !== chosen) continue; // skip older-slate rungs
-      let arr = map.get(key);
-      if (!arr) {
-        arr = [];
-        map.set(key, arr);
-      }
-      // Same effectiveOddsType normalization as getProvidedVariants — the board
-      // and the player page must classify a rung identically.
-      const oddsType = effectiveOddsType(r) ?? r.oddsType;
-      const variant: ProvidedVariant = {
-        source,
-        line: r.line,
-        oddsType,
-        multiplier: r.multiplier,
-        overOdds: r.overOdds,
-        underOdds: r.underOdds,
-      };
-      // One rung per line (the UI selects rungs by line); a NORMAL rung beats a
-      // variant sharing its number — see getProvidedVariants.
-      const at = arr.findIndex((v) => v.line === r.line);
-      if (at === -1) arr.push(variant);
-      else if (isNormalKind(oddsType) && !isNormalKind(arr[at].oddsType)) arr[at] = variant;
-    }
-  } catch (e) {
-    console.warn('[providedLines] getProvidedVariantMap failed; treating as none:', e instanceof Error ? e.message : e);
+export function rankLinedPlayers(rows: readonly LinedDay[], today: Date, limit: number): number[] {
+  const best = new Map<number, { day: number; lines: number }>();
+  // Days past sort after every day to come, newest first.
+  const rank = (d: number) => (d >= today.getTime() ? d : Number.MAX_SAFE_INTEGER - d);
+  for (const r of rows) {
+    const day = rank(r.gameDate.getTime());
+    const cur = best.get(r.playerId);
+    if (!cur || day < cur.day) best.set(r.playerId, { day, lines: r.lines });
   }
-  return map;
+  return [...best]
+    .sort(([idA, a], [idB, b]) => a.day - b.day || b.lines - a.lines || idA - idB)
+    .slice(0, limit)
+    .map(([id]) => id);
 }
 
 /**
- * Batched representative lines for a set of players from a SPECIFIC source, keyed
- * `${playerId}:${stat}` → line. One query for the whole board scan; empty map when
- * the feature is off. When a source offers a ladder, the representative rung wins
- * (prefer plain line, else demon, else goblin) — see pickRepresentative.
+ * The players these books have a recent line on, best-first (see rankLinedPlayers).
+ * `teams` narrows to those teams' rosters. Empty when the feature is off.
  */
-export async function getProvidedLineMap(
+export async function getLinedPlayerIds(
   sport: Sport,
-  playerIds: number[],
-  source: string = DEFAULT_PROVIDED_SOURCE,
-): Promise<Map<string, number>> {
-  const variantMap = await getProvidedVariantMap(sport, playerIds, source);
-  const map = new Map<string, number>();
-  for (const [key, variants] of variantMap) {
-    const rep = pickRepresentative(variants, null);
-    if (rep) map.set(key, rep.line);
-  }
-  return map;
+  opts: { sources?: readonly string[]; teams?: readonly string[]; limit: number },
+): Promise<number[]> {
+  if (!providedLinesEnabled()) return [];
+  const rows = await db.providedLine.groupBy({
+    by: ['playerId', 'gameDate'],
+    where: {
+      sport,
+      gameDate: { gte: recentCutoff() },
+      ...(opts.sources ? { source: { in: [...opts.sources] } } : {}),
+      ...(opts.teams ? { player: { team: { abbreviation: { in: [...opts.teams] } } } } : {}),
+    },
+    _count: { _all: true },
+  });
+  return rankLinedPlayers(
+    rows.map((r) => ({ playerId: r.playerId, gameDate: r.gameDate, lines: r._count._all })),
+    new Date(`${etDateIso(new Date())}T00:00:00Z`),
+    opts.limit,
+  );
 }
 
 /**

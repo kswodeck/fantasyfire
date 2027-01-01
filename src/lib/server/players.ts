@@ -72,13 +72,15 @@ import type {
 } from '@/lib/types';
 import { PROP_STATS } from '@/lib/propStats';
 import {
-  getProvidedLineMap,
-  getProvidedVariantMap,
+  getBoardLines,
+  getLinedPlayerIds,
   getProvidedVariants,
   getProvidedLinesBySource,
   getProvidedQuotesBySource,
   getBookQuoteMap,
   providedLinesEnabled,
+  type BoardLines,
+  type VariantMap,
 } from '@/lib/server/providedLines';
 import { DEFAULT_PROVIDED_SOURCE } from '@/lib/providedSources';
 import {
@@ -89,8 +91,8 @@ import {
   resolvedBreakeven,
   sidedBreakevens,
   sidedMultiplier,
-  bestVariantScore,
 } from '@/lib/payoutVariant';
+import { compareRows } from '@/lib/bookBoard';
 import type { RungQuote } from '@/lib/odds/marketBreakeven';
 import { sharedCache, SEASON_AGGREGATE_TTL } from '@/lib/server/sharedCache';
 
@@ -2070,7 +2072,8 @@ export function boardStatsFor(sport: Sport, posBucket: string | null): StatKey[]
 export interface BoardOptions {
   /** Max rows returned, after sort + caps (default 40). */
   limit?: number;
-  /** How many most-active players to scan (default 120). */
+  /** Most players to scan: the most active for getBoard (default 120), those with a
+   *  posted line for getSourcedBoards (default LINED_POOL_MAX, normally all of them). */
   scan?: number;
   /** Max rows per player (default 2). */
   perPlayerCap?: number;
@@ -2084,6 +2087,9 @@ export interface BoardOptions {
   /** Reuse an already-loaded pool (the heavy query) instead of loading a fresh one —
    *  lets one page compute board + trends from a single load. */
   pool?: BoardPool;
+  /** Books to compare prices across for "best price", and whose median picks the rung to
+   *  show. Defaults to the `sources` asked for; pass every book when asking for one. */
+  compareWith?: readonly string[];
   /** Teaser surfaces (home/sport-home): build rows from STANDARD rungs only, skipping
    *  stats where the book posts nothing but variants — a demon/goblin/alternate line
    *  never headlines a default view. Ladders still attach for the chips. */
@@ -2092,8 +2098,7 @@ export interface BoardOptions {
    * Restrict the whole board to these team abbreviations — the scan, the caps and
    * the ranking, not just the output. Pass a slate's teams to rank WITHIN it: on a
    * two-team night "top 40" then means the best reads from that game rather than
-   * the league's top 40, of which none may be playing. Undefined = the whole league
-   * (every site surface). See loadBoardPool.
+   * the league's top 40, of which none may be playing. Undefined = the whole league.
    */
   teams?: readonly string[];
 }
@@ -2160,27 +2165,22 @@ export async function getBoard(
   // The full ladder + book quotes ride along so a variant rung headlining a row is
   // scored against its OWN payout breakeven — the same read every other surface
   // (sourced boards, player page) produces for that line.
-  // These four are mutually independent — only the matchup context needs the season,
-  // and it chains off it. Awaiting them one by one cost four serial round trips for
-  // no reason; the pg pool still bounds real concurrency.
-  const [variantMap, bookQuotes, availability, ctx] = await Promise.all([
-    getProvidedVariantMap(sport, ids, opts.source),
-    getBookQuoteMap(sport, ids),
+  // These three are mutually independent — only the matchup context needs the season,
+  // and it chains off it. Awaiting them one by one cost serial round trips for no
+  // reason; the pg pool still bounds real concurrency.
+  const [lines, availability, ctx] = await Promise.all([
+    opts.pool?.lines ?? getBoardLines(sport, ids),
     getBoardAvailability(sport, ids),
     getActiveSeason(sport).then((season) => boardMatchupContext(sport, players, season)),
   ]);
-  const providedLines = new Map<string, number>();
-  for (const [key, vs] of variantMap) {
-    const rep = pickRepresentative(vs, null);
-    if (rep) providedLines.set(key, rep.line);
-  }
-  return computeBoardRows(sport, players, gamesByPlayer, providedLines, {
+  const variantMap = lines.ladders.get(opts.source ?? DEFAULT_PROVIDED_SOURCE) ?? new Map();
+  return computeBoardRows(sport, players, gamesByPlayer, representativeLines(variantMap), {
     limit,
     perPlayerCap,
     perStatCap,
     requireProvided: opts.requireProvidedLine === true,
     variantMap,
-    bookQuotes,
+    bookQuotes: lines.quotes,
     matchupGrades: ctx.grades,
     opponentMults: ctx.opponentMults,
     paceMultByPlayer: ctx.paceMultByPlayer,
@@ -2191,60 +2191,45 @@ export async function getBoard(
 }
 
 /**
- * One board per book from a SINGLE player+games load (the heavy, egress-costly
- * query). Switching books on the board therefore adds no extra egress — just a
- * small per-source provided-line lookup. Each board is pure-slate (only props that
- * book lists). Returns { [source]: BoardRow[] }.
+ * One board per book from a SINGLE load of the players those books have a line on, with
+ * their games and every book's lines. Each board is pure-slate (only props that book
+ * lists). Returns { [source]: BoardRow[] }.
  */
 export async function getSourcedBoards(
   sport: Sport,
   sources: string[],
   opts: BoardOptions = {},
 ): Promise<Record<string, BoardRow[]>> {
-  const { limit = 150, scan = 120, perPlayerCap = 2, perStatCap = 30 } = opts;
+  const { limit = 150, perPlayerCap = 2, perStatCap = 30 } = opts;
   const result: Record<string, BoardRow[]> = {};
-  const { players, gamesByPlayer, carriedOverByPlayer } =
-    opts.pool ?? (await loadBoardPool(sport, scan, opts.teams));
+  const pool = opts.pool ?? (await loadLinedPool(sport, sources, opts));
+  const { players, gamesByPlayer, carriedOverByPlayer } = pool;
   if (players.length === 0) {
     for (const s of sources) result[s] = [];
     return result;
   }
   const ids = players.map((p) => p.id);
-  // Load every book's full variant ladder once. From it derive two per-book line maps:
+  // Everything the board still needs from the DB starts here, together: every book's
+  // lines (when the pool didn't bring them), the matchup context (the expensive one — it
+  // warms every DvP table) and availability. Only the matchup context has a dependency
+  // (the season), so it chains off it inside the same combinator. One Promise.all rather
+  // than separately-started promises, so a rejection anywhere is handled here instead
+  // of surfacing as an unhandled rejection when an earlier await throws first.
+  const [lines, ctx, availability] = await Promise.all([
+    pool.lines ?? getBoardLines(sport, ids),
+    getActiveSeason(sport).then((season) => boardMatchupContext(sport, players, season)),
+    getBoardAvailability(sport, ids),
+  ]);
+  // From each book's full variant ladder derive two line maps:
   //  • normalMaps — the plain/market line only (feeds consensus + "best price" so a
   //    demon/goblin rung never skews line value), and
   //  • repMaps — the representative rung to actually show/score (prefer plain, else
   //    demon, else goblin), picked nearest the cross-book consensus.
-  // One ladder query per book, all in flight together. This awaited each book in turn,
-  // and the busy surfaces (/ and /board) pass EVERY available source — so the serial
-  // version cost one full round trip per book before any work started.
-  //
-  // Everything the board needs from the DB starts here, together: the per-book
-  // ladders, the quote map, the matchup context (the expensive one — it warms every
-  // DvP table) and availability. All four were awaited one after another, and the
-  // ladder loop awaited each book in turn on top of that — so the busy surfaces (/
-  // and /board), which pass EVERY available source, paid a full serial round trip per
-  // book before the rest even began. Only the matchup context has a dependency (the
-  // season), so it chains off it inside the same combinator. One Promise.all rather
-  // than separately-started promises, so a rejection anywhere is handled here instead
-  // of surfacing as an unhandled rejection when an earlier await throws first.
-  const [ladders, bookQuotes, ctx, availability] = await Promise.all([
-    Promise.all(sources.map((s) => getProvidedVariantMap(sport, ids, s))),
-    // Every sportsbook's two-sided quotes, once for the whole board — variant rungs
-    // whose exact line a book quotes get a MARKET-IMPLIED breakeven (de-vigged)
-    // instead of the configured approximation.
-    getBookQuoteMap(sport, ids),
-    getActiveSeason(sport).then((season) => boardMatchupContext(sport, players, season)),
-    getBoardAvailability(sport, ids),
-  ]);
-  const variantMaps: Record<string, Map<string, ProvidedVariant[]>> = {};
-  sources.forEach((s, i) => {
-    variantMaps[s] = ladders[i];
-  });
+  const ladderOf = (s: string): VariantMap => lines.ladders.get(s) ?? new Map();
   const normalMaps: Record<string, Map<string, number>> = {};
-  for (const s of sources) {
+  for (const s of opts.compareWith ?? sources) {
     const nm = new Map<string, number>();
-    for (const [key, variants] of variantMaps[s]) {
+    for (const [key, variants] of ladderOf(s)) {
       const nl = normalLine(variants);
       if (nl != null) nm.set(key, nl);
     }
@@ -2254,7 +2239,7 @@ export async function getSourcedBoards(
   const repMaps: Record<string, Map<string, number>> = {};
   for (const s of sources) {
     const rm = new Map<string, number>();
-    for (const [key, variants] of variantMaps[s]) {
+    for (const [key, variants] of ladderOf(s)) {
       // standardOnly (the teaser surfaces): rows come from STANDARD rungs only —
       // stats where the book posts nothing but demons/goblins are skipped entirely,
       // so a variant line can never headline a default view. The full ladder still
@@ -2272,8 +2257,11 @@ export async function getSourcedBoards(
       perStatCap,
       requireProvided: true,
       lineValue: { allMaps: normalMaps, consensus },
-      variantMap: variantMaps[s],
-      bookQuotes,
+      variantMap: ladderOf(s),
+      // Two-sided quotes from every sportsbook — variant rungs whose exact line a book
+      // quotes get a MARKET-IMPLIED breakeven (de-vigged) instead of the configured
+      // approximation.
+      bookQuotes: lines.quotes,
       matchupGrades: ctx.grades,
       opponentMults: ctx.opponentMults,
       paceMultByPlayer: ctx.paceMultByPlayer,
@@ -2343,6 +2331,17 @@ export async function getPlayerTopReads(
     if (sourced.length > 0) return sourced;
   }
   return getBoard(sport, caps).then(leans).catch(() => []);
+}
+
+/** The line each book shows first per `${playerId}:${stat}`: its plain line when it has
+ *  one (see pickRepresentative). */
+function representativeLines(ladders: VariantMap): Map<string, number> {
+  const out = new Map<string, number>();
+  for (const [key, variants] of ladders) {
+    const rep = pickRepresentative(variants, null);
+    if (rep) out.set(key, rep.line);
+  }
+  return out;
 }
 
 /** Median line per `${playerId}:${stat}` key across every book's line map — the market
@@ -2816,16 +2815,9 @@ function computeBoardRows(
     }
   }
 
-  // Rank by the SHOWN line's read — what the row actually displays — so the board
-  // reads as strictly FireFactor-sorted. Ties break toward the row whose best rung
-  // is stronger, which also keeps a hot-demon row inside the caps a beat longer;
-  // kind-filtered views re-rank client-side by the rung they switch to.
-  out.sort(
-    (a, b) =>
-      b.fireScore.score - a.fireScore.score ||
-      bestVariantScore(b.fireScore.score, b.variants) -
-        bestVariantScore(a.fireScore.score, a.variants),
-  );
+  // Ranked by the line each row shows; kind-filtered views re-rank client-side by the
+  // rung they switch to.
+  out.sort(compareRows);
   return capBoardRows(out, limit, perPlayerCap, perStatCap);
 }
 
@@ -2999,13 +2991,52 @@ export type BoardPool = {
   players: BoardPlayer[];
   gamesByPlayer: Map<number, PlayerGame[]>;
   /** Per player, how many of their games came from the PREVIOUS season (see
-   *  loadBoardPool). Absent/0 = a pure current-season log. Drives the board's
+   *  carryPriorSeason). Absent/0 = a pure current-season log. Drives the board's
    *  early-season disclosure; never affects the math. */
   carriedOverByPlayer?: Map<number, number>;
+  /** Every book's lines for these players, when the pool was loaded for its lines. */
+  lines?: BoardLines;
 };
 
+const BOARD_TEAM = { team: { select: { abbreviation: true, name: true, externalId: true } } } as const;
+
+/** Most players one sport's board will scan: a guard against a runaway feed, set well
+ *  above what the books price on a full day. */
+const LINED_POOL_MAX = 400;
+
 /**
- * Top-`scan` most-active players + all their games (one batched query each).
+ * The pool behind every real-line board: the players these books have a recent line on,
+ * with their games and lines.
+ *
+ * Nobody else can appear on such a board, so nobody else is loaded. This used to scan the
+ * N players with the most games EVER stored, which read a whole sport's history to rank
+ * them, loaded players no book was pricing, and left out anyone newer who was: rookies,
+ * and half of a big slate.
+ */
+async function loadLinedPool(
+  sport: Sport,
+  sources: readonly string[],
+  opts: { scan?: number; teams?: readonly string[] } = {},
+): Promise<BoardPool> {
+  const ids = await getLinedPlayerIds(sport, {
+    sources,
+    teams: opts.teams,
+    limit: opts.scan ?? LINED_POOL_MAX,
+  });
+  if (ids.length === 0) return { players: [], gamesByPlayer: new Map() };
+  const [found, games, lines] = await Promise.all([
+    db.player.findMany({ where: { id: { in: ids } }, include: BOARD_TEAM }),
+    loadBoardGames(sport, ids),
+    getBoardLines(sport, ids),
+  ]);
+  const byId = new Map(found.map((p) => [p.id, p] as const));
+  const players = ids.flatMap((id) => byId.get(id) ?? []);
+  return { players, lines, ...(await withPriorSeason(sport, players, games)) };
+}
+
+/**
+ * Top-`scan` most-active players + all their games (one batched query each): the pool for
+ * boards scored against OUR line, when no book has one, and for the accuracy ledger.
  *
  * `teams` narrows the pool to those team abbreviations. That is what makes a board
  * rank WITHIN a slate instead of across the league: the scan budget is spent on the
@@ -3025,11 +3056,20 @@ export async function loadBoardPool(
       // whole league. Only an ABSENT filter means league-wide.
       ...(teams ? { team: { abbreviation: { in: [...teams] } } } : {}),
     },
-    include: { team: { select: { abbreviation: true, name: true, externalId: true } } },
+    include: BOARD_TEAM,
     orderBy: { gameStats: { _count: 'desc' } },
     take: scan,
   });
   if (players.length === 0) return { players: [], gamesByPlayer: new Map() };
+  const games = await loadBoardGames(sport, players.map((p) => p.id));
+  return { players, ...(await withPriorSeason(sport, players, games)) };
+}
+
+/** Every current-season game of these players, newest first per player. */
+async function loadBoardGames(
+  sport: Sport,
+  playerIds: number[],
+): Promise<Map<number, PlayerGame[]>> {
   // Current season only (egress saver + correctness): the board's "recent form" must
   // not spill into prior seasons, and this matches the season-scoped DvP/leaders math.
   // Never pruned, so without this the scan multiplies by every retained season.
@@ -3038,7 +3078,7 @@ export async function loadBoardPool(
   // Per-sport column select (egress saver). The dynamic select loses Prisma's precise
   // payload type, so map through StatGameRow (stat fields optional; missing → 0).
   const rows = (await db.playerGameStat.findMany({
-    where: { playerId: { in: players.map((p) => p.id) }, season },
+    where: { playerId: { in: playerIds }, season },
     orderBy: { gameDate: 'desc' },
     select,
   })) as unknown as Array<StatGameRow & { playerId: number }>;
@@ -3048,15 +3088,24 @@ export async function loadBoardPool(
     if (list) list.push(toPlayerGame(r));
     else gamesByPlayer.set(r.playerId, [toPlayerGame(r)]);
   }
-  // Tops `gamesByPlayer` up in place for anyone the new season is too young to grade.
+  return gamesByPlayer;
+}
+
+/** Tops `gamesByPlayer` up in place for anyone the new season is too young to grade. */
+async function withPriorSeason(
+  sport: Sport,
+  players: BoardPlayer[],
+  gamesByPlayer: Map<number, PlayerGame[]>,
+): Promise<Pick<BoardPool, 'gamesByPlayer' | 'carriedOverByPlayer'>> {
+  const season = await getActiveSeason(sport);
   const { carriedOverByPlayer } = await carryPriorSeason(
     sport,
     players,
     gamesByPlayer,
     season,
-    select,
+    boardStatSelect(sport),
   );
-  return { players, gamesByPlayer, carriedOverByPlayer };
+  return { gamesByPlayer, carriedOverByPlayer };
 }
 
 /**
@@ -3196,6 +3245,7 @@ function capBoardRows<T extends { player: PlayerListItem; stat: StatKey }>(
 
 interface BoardScanOptions {
   limit?: number;
+  /** As BoardOptions.scan. */
   scan?: number;
   perPlayerCap?: number;
   perStatCap?: number;
@@ -3381,20 +3431,16 @@ export async function getTrendBoard(
 ): Promise<TrendRow[]> {
   const { limit = 80, scan = 140, perPlayerCap = 1, perStatCap = 25 } = opts;
   const { players, gamesByPlayer } = opts.pool ?? (await loadBoardPool(sport, scan));
-  const providedLines = await getProvidedLineMap(
-    sport,
-    players.map((p) => p.id),
-    opts.source,
-  );
-  const availability = await getBoardAvailability(
-    sport,
-    players.map((p) => p.id),
-  );
+  const ids = players.map((p) => p.id);
+  const [lines, availability] = await Promise.all([
+    opts.pool?.lines ?? getBoardLines(sport, ids),
+    getBoardAvailability(sport, ids),
+  ]);
   return computeTrendRows(
     sport,
     players,
     gamesByPlayer,
-    providedLines,
+    representativeLines(lines.ladders.get(opts.source ?? DEFAULT_PROVIDED_SOURCE) ?? new Map()),
     opts.requireProvidedLine === true,
     {
       limit,
@@ -3413,21 +3459,20 @@ export async function getSourcedTrends(
   sources: string[],
   opts: BoardScanOptions = {},
 ): Promise<Record<string, TrendRow[]>> {
-  const { limit = 80, scan = 140, perPlayerCap = 1, perStatCap = 25 } = opts;
+  const { limit = 80, perPlayerCap = 1, perStatCap = 25 } = opts;
   const result: Record<string, TrendRow[]> = {};
-  const { players, gamesByPlayer } = opts.pool ?? (await loadBoardPool(sport, scan));
+  const pool = opts.pool ?? (await loadLinedPool(sport, sources, opts));
+  const { players, gamesByPlayer } = pool;
   const ids = players.map((p) => p.id);
-  const availability = await getBoardAvailability(sport, ids);
+  const [lines, availability] = await Promise.all([
+    pool.lines ?? getBoardLines(sport, ids),
+    getBoardAvailability(sport, ids),
+  ]);
   for (const s of sources) {
     // Full ladders (not just the representative line) so rows can be tagged/filtered
     // by kind; the trend itself is computed vs the representative rung.
-    const variantMap = await getProvidedVariantMap(sport, ids, s);
-    const providedLines = new Map<string, number>();
-    for (const [key, variants] of variantMap) {
-      const rep = pickRepresentative(variants, null);
-      if (rep) providedLines.set(key, rep.line);
-    }
-    result[s] = computeTrendRows(sport, players, gamesByPlayer, providedLines, true, {
+    const variantMap: VariantMap = lines.ladders.get(s) ?? new Map();
+    result[s] = computeTrendRows(sport, players, gamesByPlayer, representativeLines(variantMap), true, {
       limit,
       perPlayerCap,
       perStatCap,
@@ -3449,10 +3494,7 @@ export async function getSourcedBoardsAndTrends(
   boardOpts: BoardOptions = {},
   trendOpts: BoardScanOptions = {},
 ): Promise<{ boards: Record<string, BoardRow[]>; trends: Record<string, TrendRow[]> }> {
-  // The pool is "top-N most-active players"; load the larger N so both scans are
-  // at least as deep as they'd be standalone.
-  const scan = Math.max(boardOpts.scan ?? 120, trendOpts.scan ?? 140);
-  const pool = await loadBoardPool(sport, scan);
+  const pool = await loadLinedPool(sport, sources);
   const boards = await getSourcedBoards(sport, sources, { ...boardOpts, pool });
   const trends = await getSourcedTrends(sport, sources, { ...trendOpts, pool });
   return { boards, trends };

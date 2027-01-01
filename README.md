@@ -161,8 +161,8 @@ GitHub Actions (cron) ── 8 league pulls (NBA…CBB) ──▶ PostgreSQL ◀
    workers (TS)                                                             /api/v1 route handlers
 ```
 
-- **Compute-on-read with ISR.** Pages are statically generated and revalidated
-  (hourly). Interactive "change the line/stat" lookups hit `/api/v1/[sport]/*`.
+- **Compute-on-read with ISR.** Pages are statically generated and rebuilt when an
+  ingest reports that their data changed, with a long timer as the fallback. Interactive "change the line/stat" lookups hit `/api/v1/[sport]/*`.
 - **Versioned JSON API (`/api/v1/[sport]`) is the source of truth** for the client
   and any future mobile app. The pure-TypeScript compute layer (`src/lib/stats`,
   `src/lib/odds`) has zero React/Next imports so it ports unchanged. See

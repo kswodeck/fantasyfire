@@ -175,6 +175,7 @@ model PlayerGameStat {
   opponentTeam Team   @relation("statOpponent", fields: [opponentTeamId], references: [id])
 
   @@unique([playerId, gameId])
+  @@index([playerId, season])
   @@index([sport, playerId, gameDate])
   @@index([sport, opponentTeamId, season])
 }
@@ -267,12 +268,12 @@ model ProvidedLine {
   // unavailable: PrizePicks never ships a per-line number, sportsbooks use odds.
   multiplier Float?
   gameDate   DateTime // the slate/game day this line applies to (date-only, UTC midnight)
-  fetchedAt  DateTime @default(now())
+  fetchedAt  DateTime @default(now()) // when this row last CHANGED, not when it was last seen: unchanged lines are not rewritten
 
   player Player @relation(fields: [playerId], references: [id])
 
   @@unique([sport, playerId, stat, source, gameDate, line, oddsType])
-  @@index([sport, gameDate])
+  @@index([sport, gameDate, source, playerId])
   @@index([playerId, stat])
 }
 

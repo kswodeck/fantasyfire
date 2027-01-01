@@ -4,7 +4,8 @@
 // matching athletes to our players by normalized name. The sport's statuses are
 // replaced wholesale each run, so a player who's been removed from the feed (i.e.
 // recovered) has their row cleared. Best-effort: a fetch failure for one sport is
-// logged and skipped, never fatal.
+// logged and skipped, never fatal. Sports whose injuries changed have their boards
+// rebuilt: a player ruled out drops off the board.
 //
 //   pnpm tsx src/ingest/run-injuries.ts
 import 'dotenv/config';
@@ -12,22 +13,29 @@ import { db } from '../lib/db';
 import { recordIngestRun } from './ingestRun';
 import { withDbRetry } from './dbRetry';
 import { normalizeName } from '../lib/slate';
-import { fetchEspnInjuries, type InjuryRow } from './injuries';
+import { BOARD_INJURY_FIELDS, fetchEspnInjuries, sameOnBoards, type InjuryRow } from './injuries';
 import { shouldIngest, offSeasonReason } from '../lib/seasonWindow';
 import { SPORT_LIST, type Sport } from '../lib/sports';
+import { refreshBoards } from './boardRefresh';
 
 const SPORTS: Sport[] = SPORT_LIST;
 
-async function ingestSport(sport: Sport): Promise<number> {
+interface SportResult {
+  stored: number;
+  /** Whether the sport's boards would now show something different. */
+  changed: boolean;
+}
+
+async function ingestSport(sport: Sport): Promise<SportResult> {
   // Off-season: don't fetch at all. Still clear this sport's rows (a no-op after
   // the first skipped run) so last season's injuries don't linger all summer.
   if (!shouldIngest(sport)) {
-    await withDbRetry(
+    const cleared = await withDbRetry(
       () => db.playerInjury.deleteMany({ where: { sport } }),
       `injuries clear ${sport} (off-season)`,
     );
     console.log(`[injuries:${sport}] ${offSeasonReason(sport)}`);
-    return 0;
+    return { stored: 0, changed: cleared.count > 0 };
   }
 
   let rows: InjuryRow[] = [];
@@ -35,7 +43,7 @@ async function ingestSport(sport: Sport): Promise<number> {
     rows = await fetchEspnInjuries(sport);
   } catch (err) {
     console.warn(`[injuries:${sport}] fetch failed: ${(err as Error).message}`);
-    return 0;
+    return { stored: 0, changed: false };
   }
 
   // Empty feed (out-of-season sport, or simply no injuries): nothing can match, so
@@ -45,12 +53,12 @@ async function ingestSport(sport: Sport): Promise<number> {
   // linger; final DB state is identical to the full path (createMany never fires
   // when there are no matches anyway).
   if (rows.length === 0) {
-    await withDbRetry(
+    const cleared = await withDbRetry(
       () => db.playerInjury.deleteMany({ where: { sport } }),
       `injuries clear ${sport} (empty feed)`,
     );
     console.log(`[injuries:${sport}] empty feed — cleared stored injuries, skipped roster scan`);
-    return 0;
+    return { stored: 0, changed: cleared.count > 0 };
   }
 
   const players = await withDbRetry(
@@ -101,6 +109,11 @@ async function ingestSport(sport: Sport): Promise<number> {
     });
   }
 
+  const before = await withDbRetry(
+    () => db.playerInjury.findMany({ where: { sport }, select: BOARD_INJURY_FIELDS }),
+    `injuries before ${sport}`,
+  );
+
   // Replace this sport's statuses wholesale so recovered players clear.
   //
   // Explicit timeout: Prisma's default is 5s, and on a healthy database this delete +
@@ -121,11 +134,12 @@ async function ingestSport(sport: Sport): Promise<number> {
     `injuries write ${sport}`,
   );
   console.log(`[injuries:${sport}] ${rows.length} feed rows, ${records.length} matched + stored`);
-  return records.length;
+  return { stored: records.length, changed: !sameOnBoards(before, records) };
 }
 
 async function main(): Promise<number> {
   let total = 0;
+  const changed: Sport[] = [];
   const failed = new Map<Sport, string>();
   for (const s of SPORTS) {
     // The header promises best-effort per sport, but only the FETCH was ever
@@ -135,7 +149,9 @@ async function main(): Promise<number> {
     // busiest; a single connect blip was taking the entire workflow red even though
     // every sport's feed had been fetched fine. Retried above, and isolated here.
     try {
-      total += await ingestSport(s);
+      const result = await ingestSport(s);
+      total += result.stored;
+      if (result.changed) changed.push(s);
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
       failed.set(s, msg);
@@ -158,6 +174,7 @@ async function main(): Promise<number> {
         'failed sport keep their previous values rather than being cleared.',
     );
   }
+  await refreshBoards(changed, 'injuries');
   return total;
 }
 
