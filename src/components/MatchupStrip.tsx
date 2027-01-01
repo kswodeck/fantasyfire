@@ -1,6 +1,6 @@
 'use client';
 
-import Link from 'next/link';
+import Link from '@/components/AppLink';
 import type { TonightGame } from '@/lib/types';
 import type { Sport } from '@/lib/sports';
 import { TeamLogo } from './TeamLogo';

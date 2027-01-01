@@ -1,6 +1,6 @@
 'use client';
 
-import Link from 'next/link';
+import Link from '@/components/AppLink';
 import { useSavedProps } from '@/hooks/useSavedProps';
 import { isPropSaved, toggleSavedProp, type PropSide } from '@/lib/savedProps';
 import { sourceLabel } from '@/lib/providedSources';

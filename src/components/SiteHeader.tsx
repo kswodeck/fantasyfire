@@ -1,4 +1,4 @@
-import Link from 'next/link';
+import Link from '@/components/AppLink';
 import { FlameMark } from './FlameMark';
 import { SportsMenu } from './SportsMenu';
 import { ThemeToggle } from './ThemeToggle';

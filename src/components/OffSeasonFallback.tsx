@@ -1,4 +1,4 @@
-import Link from 'next/link';
+import Link from '@/components/AppLink';
 import { getLeaders } from '@/lib/server/players';
 import { FilterableLeaders } from './FilterableLeaders';
 import { STAT_DEFS, type StatKey } from '@/lib/stats';

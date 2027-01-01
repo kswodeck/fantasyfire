@@ -8,23 +8,15 @@ import { THIRD_PARTY_SCRIPT_URLS } from '@/lib/sentryFilters';
 Sentry.init({
   dsn: 'https://600bb557d0cf1045efa23a124c7d556a@o4512274507038720.ingest.us.sentry.io/4512274513592320',
 
-  // Add optional integrations for additional features
-  integrations: [Sentry.replayIntegration()],
-
   // Drop errors thrown from third-party scripts we load but don't own (Vercel Speed
   // Insights, analytics tags, browser extensions) — see src/lib/sentryFilters.ts.
   denyUrls: THIRD_PARTY_SCRIPT_URLS,
 
-  // Define how likely traces are sampled. Adjust this value in production, or use tracesSampler for greater control.
-  tracesSampleRate: 1,
-
-  // Define how likely Replay events are sampled.
-  // This sets the sample rate to be 10%. You may want this to be 100% while
-  // in development and sample at a lower rate in production
-  replaysSessionSampleRate: 0.1,
-
-  // Define how likely Replay events are sampled when an error occurs.
-  replaysOnErrorSampleRate: 1.0,
+  // Share of page loads traced for performance. Errors are always reported in full.
+  // Session replay is deliberately not enabled: it added 40 KB (gzipped) of script to
+  // every page, and its recordings upload through our own /monitoring tunnel, so each one
+  // was billed as Vercel requests and transfer.
+  tracesSampleRate: 0.05,
 
   // Turns off collection of data that could identify users. Adjust per category:
   // https://docs.sentry.io/platforms/javascript/configuration/options/#dataCollection

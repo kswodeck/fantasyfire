@@ -1,7 +1,7 @@
 'use client';
 
 import { useState } from 'react';
-import Link from 'next/link';
+import Link from '@/components/AppLink';
 import { useQuery } from '@tanstack/react-query';
 import type { BoardRow, PlayerResearch, ProvidedVariant } from '@/lib/types';
 import type { Sport } from '@/lib/sports';

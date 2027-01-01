@@ -1,6 +1,6 @@
 'use client';
 
-import Link from 'next/link';
+import Link from '@/components/AppLink';
 import { usePathname } from 'next/navigation';
 
 // Cross-sport secondary nav — the all-sports counterpart to SportNav. Links the

@@ -1,4 +1,4 @@
-import Link from 'next/link';
+import Link from '@/components/AppLink';
 import type { LeaderRow } from '@/lib/types';
 import type { Sport } from '@/lib/sports';
 import { getTeam } from '@/lib/teams';

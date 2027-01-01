@@ -1,4 +1,4 @@
-import Link from 'next/link';
+import Link from '@/components/AppLink';
 import type { DvpCell } from '@/lib/stats';
 import { STAT_DEFS } from '@/lib/stats';
 import { num1, ordinal, formatIsoDate } from '@/lib/format';

@@ -14,7 +14,7 @@ export const dynamicParams = false;
 // serve every repeat hit (crawlers dominate this route) from cache instead of
 // re-scanning the whole roster per request. Client-side name/team/position filtering
 // is unaffected — PlayerBrowser holds the full roster and filters in memory.
-export const revalidate = 3600;
+export const revalidate = 21600; // 6h — the data behind it lands once a night
 
 export function generateStaticParams() {
   return SPORT_LIST.map((sport) => ({ sport }));

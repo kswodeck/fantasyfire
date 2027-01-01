@@ -1,5 +1,5 @@
 import type { Metadata } from 'next';
-import Link from 'next/link';
+import Link from '@/components/AppLink';
 import { notFound } from 'next/navigation';
 import { Breadcrumbs } from '@/components/Breadcrumbs';
 import { SportSelect } from '@/components/SportSelect';
@@ -16,7 +16,7 @@ import { STAT_DEFS, type StatKey } from '@/lib/stats';
 import { SPORT_LIST, SPORTS, isSport, type Sport } from '@/lib/sports';
 import type { LeaderRow } from '@/lib/types';
 
-export const revalidate = 3600;
+export const revalidate = 21600; // 6h — the data behind it lands once a night
 export const dynamicParams = false;
 
 // Leaders-eligible stats per sport (those with a clean per-game aggregate).

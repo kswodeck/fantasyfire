@@ -3,6 +3,7 @@
   "framework": "nextjs",
   "installCommand": "pnpm install --frozen-lockfile",
   "buildCommand": "prisma generate && next build",
+  "ignoreCommand": "sh scripts/vercel-skip-build.sh",
   "git": {
     "deploymentEnabled": {
       "*": false,
