@@ -3,6 +3,8 @@ import Link from 'next/link';
 import { Breadcrumbs } from '@/components/Breadcrumbs';
 import { getIngestStatus, type IngestStatus, type JobName } from '@/lib/server/status';
 import { SPORTS } from '@/lib/sports';
+import type { BookFeed, BookState } from '@/lib/bookHealth';
+import { sourceLabel } from '@/lib/providedSources';
 import { formatIsoDate } from '@/lib/format';
 
 // 10 min — the ingest cadence this page reports on is 15 min, so sub-10-min
@@ -56,6 +58,15 @@ function duration(ms: number | null): string {
   const m = Math.floor(s / 60);
   return `${m}m ${Math.round(s - m * 60)}s`;
 }
+
+const bookLabel = (feed: BookFeed): string =>
+  feed === 'rotowire' ? 'RT Sports + sportsbooks' : sourceLabel(feed);
+
+const BOOK_STATE: Record<BookState, { tone: 'ok' | 'warn' | 'bad'; text: string }> = {
+  live: { tone: 'ok', text: 'Live' },
+  backup: { tone: 'warn', text: 'Main lines only, from a backup feed' },
+  down: { tone: 'bad', text: 'Unavailable right now' },
+};
 
 const DOT: Record<'ok' | 'warn' | 'bad', string> = {
   ok: 'bg-over',
@@ -192,6 +203,48 @@ export default async function StatusPage() {
               </tbody>
             </table>
           </div>
+
+          {status.books.length > 0 && (
+            <>
+              <h2 className="mt-8 text-xs font-semibold uppercase tracking-wide text-muted">
+                Book lines by source
+              </h2>
+              <div className="mt-2 overflow-x-auto rounded-xl border border-line bg-surface">
+                <table className="w-full min-w-[34rem] text-sm">
+                  <thead>
+                    <tr className="border-b border-line text-left text-xs uppercase tracking-wide text-muted">
+                      <th className="px-3 py-2 font-semibold">Book</th>
+                      <th className="px-3 py-2 font-semibold">Status</th>
+                      <th className="px-3 py-2 font-semibold">Last full pull</th>
+                      <th className="px-3 py-2 text-right font-semibold">Lines</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {status.books.map((b) => (
+                      <tr key={b.feed} className="border-b border-line last:border-0 align-top">
+                        <td className="px-3 py-2 font-medium">
+                          <span className="flex items-center gap-2">
+                            <span
+                              className={`h-2 w-2 shrink-0 rounded-full ${DOT[BOOK_STATE[b.state].tone]}`}
+                              aria-hidden="true"
+                            />
+                            {bookLabel(b.feed)}
+                          </span>
+                        </td>
+                        <td className="px-3 py-2 text-muted">{BOOK_STATE[b.state].text}</td>
+                        <td className="px-3 py-2 text-muted">
+                          {b.lastGoodAt ? relTime(b.lastGoodAt, status!.generatedAt) : '—'}
+                        </td>
+                        <td className="px-3 py-2 text-right tabular-nums text-muted">
+                          {b.lines == null ? '—' : b.lines.toLocaleString()}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </>
+          )}
 
           <p className="mt-4 text-xs leading-relaxed text-muted">
             Jobs run once daily (~10:00 UTC) after the prior night&rsquo;s games settle; a job is

@@ -117,6 +117,20 @@ export function droughtFailure(
   );
 }
 
+/**
+ * Keep aggregator rows only for books whose own scraper is down.
+ *
+ * Not for a book that merely blipped: RotoWire has the main line and none of the
+ * alternates, and a full board of those is authoritative (see staleRows), so one rate-limited
+ * run would delete the demons, goblins and alternates stored half an hour earlier.
+ */
+export function selectBackupRows<T extends { source: string; backup?: boolean }>(
+  rows: readonly T[],
+  downSources: ReadonlySet<string>,
+): T[] {
+  return rows.filter((r) => !r.backup || downSources.has(r.source));
+}
+
 // ---------------------------------------------------------------------------
 // Bulk upsert SQL. Pure string/param assembly so the shape below is unit-tested
 // without a database — the execution loop lives in run-ingest-providedlines.ts.

@@ -19,7 +19,8 @@ const SITE = 'https://site.api.espn.com/apis/site/v2/sports';
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
-async function getJson<T = unknown>(url: string, attempts = 4, timeoutMs = 20000): Promise<T> {
+/** GET JSON with backoff on ESPN's transient statuses. Shared with the NBA client. */
+export async function getJson<T = unknown>(url: string, attempts = 4, timeoutMs = 20000): Promise<T> {
   let lastErr: unknown;
   for (let i = 1; i <= attempts; i++) {
     const ctrl = new AbortController();
@@ -110,12 +111,16 @@ export interface EspnBio {
 
 interface RosterAthlete {
   id?: string;
+  firstName?: string;
+  lastName?: string;
+  displayName?: string;
   position?: { abbreviation?: string };
   jersey?: string;
   displayHeight?: string;
   weight?: number;
   college?: { name?: string };
   experience?: { years?: number };
+  debutYear?: number;
   draft?: { year?: number; round?: number; selection?: number };
 }
 interface RosterApi {
@@ -124,31 +129,55 @@ interface RosterApi {
   athletes?: (RosterAthlete & { items?: RosterAthlete[] })[];
 }
 
-/** athleteId -> bio for one team's full roster (grouped or flat shape). */
-export async function getEspnRosterBios(path: string, teamExternalId: number): Promise<Map<number, EspnBio>> {
-  const map = new Map<number, EspnBio>();
-  const j = await getJson<RosterApi>(`${SITE}/${path}/teams/${teamExternalId}/roster`).catch(
-    () => ({ athletes: [] }) as RosterApi,
-  );
+/** One rostered athlete: identity, seasons of service, and bio. */
+export interface EspnRosterEntry {
+  athleteId: number;
+  firstName: string;
+  lastName: string;
+  /** 0 for a rookie; afterwards it counts the current season too (a second-year player
+   *  reads 2). Null when the feed omits it. */
+  experienceYears: number | null;
+  /** First season, which ESPN only fills in for some players. */
+  debutYear: number | null;
+  bio: EspnBio;
+}
+
+/** One team's full roster (grouped or flat shape). Throws on a failed fetch. */
+export async function getEspnRoster(path: string, teamExternalId: number): Promise<EspnRosterEntry[]> {
+  const out = new Map<number, EspnRosterEntry>();
+  const j = await getJson<RosterApi>(`${SITE}/${path}/teams/${teamExternalId}/roster`);
   const put = (a: RosterAthlete) => {
     if (!a.id) return;
-    map.set(Number(a.id), {
-      position: a.position?.abbreviation ?? null,
-      jersey: a.jersey ?? null,
-      height: a.displayHeight ?? null,
-      weight: a.weight != null ? Math.round(a.weight) : null,
-      college: a.college?.name ?? null,
-      draftYear: a.draft?.year ?? null,
-      draftRound: a.draft?.round ?? null,
-      draftNumber: a.draft?.selection ?? null,
-      fromYear: a.experience?.years != null ? new Date().getUTCFullYear() - a.experience.years : null,
+    const years = a.experience?.years ?? null;
+    out.set(Number(a.id), {
+      athleteId: Number(a.id),
+      ...splitName(a.displayName, a.firstName, a.lastName),
+      experienceYears: years,
+      debutYear: a.debutYear ?? null,
+      bio: {
+        position: a.position?.abbreviation ?? null,
+        jersey: a.jersey ?? null,
+        height: a.displayHeight ?? null,
+        weight: a.weight != null ? Math.round(a.weight) : null,
+        college: a.college?.name ?? null,
+        draftYear: a.draft?.year ?? null,
+        draftRound: a.draft?.round ?? null,
+        draftNumber: a.draft?.selection ?? null,
+        fromYear: years != null ? new Date().getUTCFullYear() - years : null,
+      },
     });
   };
   for (const entry of j.athletes ?? []) {
     if (Array.isArray(entry.items)) for (const a of entry.items) put(a);
     else put(entry);
   }
-  return map;
+  return [...out.values()];
+}
+
+/** athleteId -> bio for one team's roster; empty when the roster can't be fetched. */
+export async function getEspnRosterBios(path: string, teamExternalId: number): Promise<Map<number, EspnBio>> {
+  const roster = await getEspnRoster(path, teamExternalId).catch((): EspnRosterEntry[] => []);
+  return new Map(roster.map((r) => [r.athleteId, r.bio]));
 }
 
 // ---- Scoreboard -> completed events ----
@@ -245,7 +274,7 @@ export interface EspnGenBoxRow {
 /** Resolve first/last name. Summaries often ship lastName WITHOUT firstName
  *  (hockey, soccer), so a lone lastName is combined with displayName rather than
  *  trusted alone — injury/props name-matching and slugs need the full name. */
-function splitName(displayName: string | undefined, firstName?: string, lastName?: string): { firstName: string; lastName: string } {
+export function splitName(displayName: string | undefined, firstName?: string, lastName?: string): { firstName: string; lastName: string } {
   if (firstName && lastName) {
     return { firstName, lastName };
   }

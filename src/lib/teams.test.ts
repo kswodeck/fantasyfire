@@ -53,6 +53,11 @@ describe('image URLs', () => {
     );
     expect(playerHeadshotUrl('nba', 2544, 'lg')).toContain('1040x760/2544.png');
   });
+  it('NBA player added from ESPN (negative id) uses the ESPN headshot', () => {
+    expect(playerHeadshotUrl('nba', -5105550)).toBe(
+      'https://a.espncdn.com/i/headshots/nba/players/full/5105550.png',
+    );
+  });
   it('MLB headshot url by size', () => {
     expect(playerHeadshotUrl('mlb', 592450)).toBe(
       'https://midfield.mlbstatic.com/v1/people/592450/spots/120',

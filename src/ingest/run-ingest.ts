@@ -27,6 +27,7 @@ import type { PlayerGameLogRow, PlayerIndexRow } from './nba';
 import { configuredSeason, previousNbaSeason } from '../lib/season';
 import { shouldIngest, offSeasonReason } from '../lib/seasonWindow';
 import { ingestEspnNbaFallback, cleanupEspnDuplicates } from './espn-fallback';
+import { planAdoptions } from './nbaRoster';
 
 const SPORT = 'nba';
 const CHUNK = 1000;
@@ -53,7 +54,7 @@ async function fetchSeason(
   return { players, logs };
 }
 
-async function main() {
+async function main(): Promise<number | void> {
   // Off-season short-circuit — no games to pull all summer. INGEST_IGNORE_SEASON=true
   // forces a run (backfills, or a season that shifted off the typical calendar).
   if (!shouldIngest('nba')) {
@@ -78,30 +79,22 @@ async function main() {
     }
   } catch (err) {
     if (err instanceof NbaLikelyBlockedError) {
-      // EXPECTED failure mode, NOT a bug: stats.nba.com blocks many datacenter
-      // IPs (GitHub Actions runners included). Don't fail the whole nightly job
-      // over it — the MLB step still runs and the site keeps serving the last
-      // good NBA data (the "updated through {date}" stamp shows its real age).
-      // Emit a visible GitHub Actions warning and exit 0.
-      //   Recovery, in order: re-run the job (a fresh runner IP is often not
-      //   blocked) → run `pnpm ingest:prod` from a non-cloud host on a cron.
-      //   Set INGEST_STRICT=true to make this a hard failure instead.
+      // EXPECTED, not a bug: stats.nba.com blocks datacenter IPs, GitHub Actions
+      // runners included — in practice every night. ESPN's endpoints don't, so they
+      // carry rosters, players and box scores instead (see espn-fallback.ts). Emit a
+      // visible warning rather than failing the job.
+      //   To use stats.nba.com anyway, run `pnpm ingest:prod` from a non-cloud host.
+      //   Set INGEST_STRICT=true to make the block itself a hard failure.
       console.log(
-        '::warning title=NBA ingest skipped::stats.nba.com blocked this runner ' +
-          '(expected cloud-IP block); falling back to ESPN for recent games.',
+        '::warning title=NBA ingest via ESPN::stats.nba.com blocked this runner ' +
+          '(expected cloud-IP block); using ESPN rosters and box scores.',
       );
       console.error(err.message);
-      // ESPN's endpoints rarely block datacenter IPs. Fill the last few days of
-      // games so NBA data stays fresh; this is corruption-safe (matchup-keyed
-      // games + a cleanup that removes ESPN fill-ins once the canonical game lands).
-      try {
-        const r = await ingestEspnNbaFallback(5);
-        console.log(`[ingest] ESPN fallback: ${r.written} stat rows written, ${r.unmatched} unmatched.`);
-      } catch (e) {
-        console.warn(`[ingest] ESPN fallback also failed: ${(e as Error).message}`);
-      }
       if (process.env.INGEST_STRICT === 'true') process.exitCode = 1;
-      return;
+      // Not caught: with BOTH sources down there is no fresh NBA data at all, and
+      // swallowing that recorded the run as a success on /status.
+      const r = await ingestEspnNbaFallback();
+      return r.written;
     }
     throw err;
   }
@@ -147,6 +140,20 @@ async function main() {
   // "luka-dončić") and de-duplicate. Existing players KEEP their slug (stable
   // URLs across re-ingests); new players get a deduped slug seeded with slugs
   // already taken so they never collide with an existing row.
+  // Players the ESPN fallback added carry a placeholder id; give them their real
+  // PERSON_ID first so the upsert below updates them instead of inserting a twin.
+  const stored = await db.player.findMany({
+    where: { sport: SPORT },
+    select: { id: true, externalId: true, firstName: true, lastName: true },
+  });
+  const adoptions = planAdoptions(stored, players);
+  for (const [id, externalId] of adoptions) {
+    await db.player.update({ where: { id }, data: { externalId } });
+  }
+  if (adoptions.size > 0) {
+    console.log(`[ingest] matched ${adoptions.size} ESPN-added player(s) to stats.nba.com ids`);
+  }
+
   const existingPlayers = await db.player.findMany({
     where: { sport: SPORT },
     select: { externalId: true, slug: true },

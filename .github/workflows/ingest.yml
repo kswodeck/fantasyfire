@@ -4,15 +4,12 @@ name: Ingest NBA + MLB + NFL + NHL + WNBA + MLS + CFB + CBB data
 # hidden football/nfl API, and upserts into Postgres.
 #
 # WHY GITHUB ACTIONS (not Vercel): stats.nba.com frequently blocks AWS/Vercel/
-# cloud IP ranges, so the NBA ingest must NOT run from a Vercel function. GitHub
-# Actions runners usually work, but their IPs are *occasionally* blocked too.
-# If a run fails with NbaLikelyBlockedError (every request timed out), that is
-# the IP block — not a code bug. Fallbacks, in order of effort:
-#   1. Re-run the job (block is often transient / IP-specific).
-#   2. Run the ingest from a small always-on VPS or locally on a cron.
-#   3. Implement the documented ESPN fallback client (see docs/PLAN.md §2).
-# Do NOT fabricate or stub data to work around the block. statsapi.mlb.com is
-# generally NOT IP-blocked, so the MLB step runs even if the NBA step fails.
+# cloud IP ranges, so the NBA ingest must NOT run from a Vercel function. It blocks
+# GitHub Actions runners as well: NbaLikelyBlockedError in the log is expected, and
+# the NBA step then pulls rosters, players and box scores from ESPN instead
+# (src/ingest/espn-fallback.ts). To use stats.nba.com anyway, run the ingest from a
+# small always-on VPS or locally. Do NOT fabricate or stub data to work around the
+# block. statsapi.mlb.com is generally NOT IP-blocked.
 #
 # Migrations are NOT run here — they live in migrate.yml (push to main), so a
 # schema change or DB hiccup can't block the data pull. This job only reads/writes

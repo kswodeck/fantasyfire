@@ -211,7 +211,12 @@ export default async function PlayerStatPage({ params }: PageProps) {
         {answer}
       </p>
 
-      <PlayerBioBar bio={research.bio} experience={experience} sport={sport} />
+      <PlayerBioBar
+        bio={research.bio}
+        experience={experience}
+        sport={sport}
+        draftKnown={player.externalId > 0}
+      />
 
       <PlayerResearchClient
         slug={player.slug}

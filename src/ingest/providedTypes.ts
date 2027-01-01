@@ -39,4 +39,10 @@ export interface ProvidedLineRow {
   multiplier?: number | null;
   /** Date-only (UTC midnight) the line applies to. */
   gameDate: Date;
+  /**
+   * True when this row came from the RotoWire aggregator for a book we scrape
+   * directly. It lacks that book's alternate rungs, so it is only used while the direct
+   * scraper is down — see selectBackupRows in providedSync.ts.
+   */
+  backup?: boolean;
 }

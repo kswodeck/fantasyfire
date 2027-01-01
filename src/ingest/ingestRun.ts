@@ -37,6 +37,16 @@ async function record(
   }
 }
 
+/** One finished unit of work inside a job — e.g. a single book's pull within the lines
+ *  ingest — recorded under its own job name so its health can be tracked separately. */
+export async function recordUnit(
+  job: string,
+  startedAt: Date,
+  result: { rowsWritten: number; error: string | null },
+): Promise<void> {
+  await record(job, startedAt, result.error === null ? 'success' : 'failure', result.rowsWritten, result.error);
+}
+
 /**
  * Run a job's main() and write its IngestRun audit row. If main() resolves to a
  * number, it's stored as rowsWritten. Rethrows on failure.

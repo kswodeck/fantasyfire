@@ -47,7 +47,6 @@ describe('every ESPN caller uses the shared headers', () => {
   // reintroducing a hand-rolled UA.
   const FILES = [
     'src/ingest/espnSports.ts',
-    'src/ingest/espn.ts',
     'src/ingest/nfl/client.ts',
     'src/ingest/injuries.ts',
     'src/ingest/gameOdds.ts',
@@ -58,5 +57,11 @@ describe('every ESPN caller uses the shared headers', () => {
     const src = readFileSync(file, 'utf8');
     expect(src).toContain('ESPN_HEADERS');
     expect(src).not.toMatch(/'User-Agent':/);
+  });
+
+  it('src/ingest/espn.ts makes no request of its own — it goes through espnSports', () => {
+    const src = readFileSync('src/ingest/espn.ts', 'utf8');
+    expect(src).not.toMatch(/\bfetch\(/);
+    expect(src).toMatch(/import \{[^}]*\bgetJson\b[^}]*\} from '\.\/espnSports'/);
   });
 });

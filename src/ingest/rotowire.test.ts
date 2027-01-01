@@ -9,7 +9,9 @@ import { sidedBreakevens } from '../lib/payoutVariant';
 // bottom — so the parser validates every price before it keeps one.
 
 /** A one-prop payload where each entry of `lines` is a book's quote for that prop. */
-function body(lines: Array<{ book: string; over?: number | null; under?: number | null }>): RwResponse {
+function body(
+  lines: Array<{ book: string; over?: number | null; under?: number | null; overMultiplier?: number }>,
+): RwResponse {
   return {
     entities: [{ entityID: 77, eventID: 5, sport: 'MLB', name: 'Test Batter' }],
     markets: [{ marketID: 10, category: 'Game', marketName: 'Hits' }],
@@ -87,5 +89,46 @@ describe('rotowire price validation', () => {
     const real = sidedBreakevens({ overOdds: -110, underOdds: -110 });
     expect(real!.over).toBeCloseTo(0.524, 3);
     expect(real!.under).toBeCloseTo(0.524, 3);
+  });
+});
+
+describe('rotowire backup books', () => {
+  it('keeps Underdog’s own price and multiplier, tagged as its main line', () => {
+    const rows = parse(
+      body([
+        { book: 'underdog', over: -182, under: 111, overMultiplier: 0.82 },
+        { book: 'draftkings-sb', over: -115, under: -105 },
+      ]),
+    );
+    expect(rows).toHaveLength(2);
+    expect(rows[0]).toMatchObject({
+      source: 'underdog',
+      oddsType: 'balanced',
+      overOdds: -182,
+      underOdds: 111,
+      multiplier: 0.82,
+      backup: true,
+    });
+    expect(rows[1].source).toBe('draftkings');
+    expect(rows[1].backup).toBeUndefined();
+  });
+
+  it('drops the placeholder price RotoWire puts on every Pick6 line', () => {
+    const dropped = new Map<string, number>();
+    const out: ProvidedLineRow[] = [];
+    parseRwBody(body([{ book: 'pick6', over: -137, under: -137 }]), out, dropped);
+    expect(out[0]).toMatchObject({
+      source: 'pick6',
+      oddsType: 'standard',
+      overOdds: null,
+      underOdds: null,
+      multiplier: null,
+      backup: true,
+    });
+    expect(dropped.size).toBe(0); // expected, so not worth a warning every run
+  });
+
+  it('never emits a book whose direct scraper is authoritative', () => {
+    expect(parse(body([{ book: 'prizepicks' }, { book: 'sleeper' }]))).toHaveLength(0);
   });
 });
