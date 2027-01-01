@@ -70,7 +70,6 @@ import type {
   SlateResult,
   TonightGame,
 } from '@/lib/types';
-import { PROP_STATS } from '@/lib/propStats';
 import {
   getBoardLines,
   getLinedPlayerIds,
@@ -668,10 +667,17 @@ const INJURY_SEVERITY: Record<string, number> = {
   questionable: 2,
   'day-to-day': 3,
 };
-export async function getInjuryReport(sport: Sport): Promise<InjuryReportRow[]> {
+export async function getInjuryReport(
+  sport: Sport,
+  /** Only players on these teams (abbreviations); everyone when omitted. */
+  teams?: string[],
+): Promise<InjuryReportRow[]> {
   const rows = await db.playerInjury
     .findMany({
-      where: { sport },
+      where: {
+        sport,
+        ...(teams ? { player: { team: { abbreviation: { in: teams } } } } : {}),
+      },
       select: {
         status: true,
         fantasyStatus: true,
@@ -710,49 +716,9 @@ export async function getInjuryReport(sport: Sport): Promise<InjuryReportRow[]> 
     );
 }
 
-/** All slugs for a sport (sitemap — every player stays crawlable). */
-export async function getAllPlayerSlugs(sport: Sport): Promise<string[]> {
-  const rows = await db.player.findMany({
-    where: { sport },
-    select: { slug: true },
-    orderBy: { slug: 'asc' },
-  });
-  return rows.map((r) => r.slug);
-}
-
-/**
- * Slug + last game date for every player in a sport, for accurate per-URL
- * sitemap `lastModified` (a real recrawl signal instead of a blanket "now").
- * Two cheap queries (players + a grouped max(gameDate)) joined in memory.
- */
-export async function getPlayerSlugsWithFreshness(
-  sport: Sport,
-): Promise<{ slug: string; lastGameDate: Date | null }[]> {
-  const [players, freshness] = await Promise.all([
-    db.player.findMany({
-      where: { sport },
-      select: { id: true, slug: true },
-      orderBy: { slug: 'asc' },
-    }),
-    db.playerGameStat.groupBy({
-      by: ['playerId'],
-      where: { sport },
-      _max: { gameDate: true },
-    }),
-  ]);
-  const lastByPlayer = new Map(
-    freshness.map((f) => [f.playerId, f._max.gameDate ?? null]),
-  );
-  return players.map((p) => ({
-    slug: p.slug,
-    lastGameDate: lastByPlayer.get(p.id) ?? null,
-  }));
-}
-
 /**
  * Slugs for the busiest players in a sport, used by generateStaticParams. The
- * rest render on-demand (ISR) on first visit — keeps build time bounded while
- * every player stays in the sitemap and indexable.
+ * rest render on-demand (ISR) on first visit — keeps build time bounded.
  */
 export async function getTopPlayerSlugs(sport: Sport, limit = 150): Promise<string[]> {
   const rows = await db.player.findMany({
@@ -956,38 +922,6 @@ export async function getDataFreshness(sport: Sport): Promise<string | null> {
     _max: { gameDate: true },
   });
   return r._max.gameDate ? r._max.gameDate.toISOString().slice(0, 10) : null;
-}
-
-/**
- * Valid (slug, stat) combos for the programmatic per-player prop pages — the top
- * `limit` most-active players × PROP_STATS, skipping MLB pitchers (who have no
- * hitting prop pages). Single source for generateStaticParams + the sitemap.
- */
-export async function getPropStatParams(
-  sport: Sport,
-  limit = 120,
-): Promise<{ slug: string; stat: string }[]> {
-  const players = await db.player.findMany({
-    where: { sport },
-    orderBy: { gameStats: { _count: 'desc' } },
-    take: limit,
-    select: { slug: true, posBucket: true },
-  });
-  const out: { slug: string; stat: string }[] = [];
-  for (const p of players) {
-    if (sport === 'mlb' && p.posBucket === 'P') continue;
-    // The default stat's content lives on the base player page — skip it here so
-    // /[slug]/[defaultStat] is never built or sitemapped (no near-duplicate).
-    const def = defaultStatForSport(sport, p.posBucket);
-    // Only the stats valid for this player's role — so an NFL WR never gets a
-    // passing-yards page (a no-op intersection for NBA / MLB hitters).
-    const valid = new Set<StatKey>(statKeysForSport(sport, p.posBucket));
-    for (const stat of PROP_STATS[sport]) {
-      if (stat === def || !valid.has(stat)) continue;
-      out.push({ slug: p.slug, stat });
-    }
-  }
-  return out;
 }
 
 /** The sports whose DvP uses the minutes-gated query (they store per-game minutes:
@@ -3500,6 +3434,15 @@ export async function getSourcedBoardsAndTrends(
   return { boards, trends };
 }
 
+/** cache(): a page that shows many tables (matchups, a game) needs the names once. */
+const getTeamsById = cache(async (sport: Sport) => {
+  const teams = await db.team.findMany({
+    where: { sport },
+    select: { id: true, abbreviation: true, name: true, externalId: true },
+  });
+  return new Map(teams.map((t) => [t.id, t]));
+});
+
 /**
  * Full defense-vs-position (NBA) / pitching-allowed (MLB) table for a stat:
  * every team ranked by how much of the stat they allow, with an A–F grade.
@@ -3519,11 +3462,7 @@ export async function getDvpTable(
           ? await getSoccerDvpTable(sport, posBucket, stat, season)
           : await getMlbHitterMatchupTable(stat, season);
   if (cells.length === 0) return [];
-  const teams = await db.team.findMany({
-    where: { sport },
-    select: { id: true, abbreviation: true, name: true, externalId: true },
-  });
-  const byId = new Map(teams.map((t) => [t.id, t]));
+  const byId = await getTeamsById(sport);
   return cells
     .map((c) => {
       const t = byId.get(c.opponentTeamId);
@@ -3956,40 +3895,3 @@ export const getTodaySlateTeams = cache(async (sport: Sport): Promise<string[]> 
     ),
   ];
 });
-
-/** One scheduled game by its external id — for the per-game page reached from a player's
- *  "next matchup" card. Upcoming only (date >= today); past/unknown ids return null so
- *  the game page shows its "not on the slate" fallback. */
-export async function getScheduledGame(
-  sport: Sport,
-  externalId: string,
-): Promise<TonightGame | null> {
-  const todayUtc = new Date();
-  todayUtc.setUTCHours(0, 0, 0, 0);
-  const r = await db.scheduledGame.findFirst({
-    where: { sport, externalId, date: { gte: todayUtc } },
-    include: {
-      homeTeam: { select: { abbreviation: true, name: true, externalId: true } },
-      awayTeam: { select: { abbreviation: true, name: true, externalId: true } },
-    },
-  });
-  if (!r) return null;
-  return {
-    externalId: r.externalId,
-    date: r.date.toISOString().slice(0, 10),
-    startTime: r.startTime ? r.startTime.toISOString() : null,
-    status: r.status,
-    home: {
-      abbr: r.homeTeam.abbreviation,
-      name: teamDisplayName(sport, r.homeTeam.abbreviation, r.homeTeam.name),
-      externalId: r.homeTeam.externalId,
-    },
-    away: {
-      abbr: r.awayTeam.abbreviation,
-      name: teamDisplayName(sport, r.awayTeam.abbreviation, r.awayTeam.name),
-      externalId: r.awayTeam.externalId,
-    },
-    homeProbablePitcher: r.homeProbablePitcher,
-    awayProbablePitcher: r.awayProbablePitcher,
-  };
-}

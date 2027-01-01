@@ -1,5 +1,6 @@
 'use client';
 
+import { isRead } from '@/lib/gamePage';
 import type { Sport } from '@/lib/sports';
 import type { BoardRow, TonightGame } from '@/lib/types';
 import { BoardTable } from './BoardTable';
@@ -38,9 +39,7 @@ export function GameLeans({
   // Below-cutoff rows ("No read") add noise on a per-game page — a reader wants the
   // matchup's genuine leans, not every line we looked at. The full universe stays
   // browsable on the board/player pages.
-  const rows = allRows.filter(
-    (r) => r.fireScore.tier !== 'Pass' && r.fireScore.tier !== 'No lean',
-  );
+  const rows = allRows.filter(isRead);
   const payout = useBoardPayoutFilter(rows);
 
   return (

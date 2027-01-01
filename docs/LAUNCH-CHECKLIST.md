@@ -11,7 +11,9 @@ established and professional. Each item is marked **[Owner]** (you, in a dashboa
 
 ## ✅ What you already have (don't rebuild these)
 
-- Dynamic `/sitemap.xml` (accurate per-player `lastmod`) and `/robots.txt`.
+- Dynamic `/sitemap.xml` and `/robots.txt`. The sitemap is an index of one file per league
+  plus upcoming games and general pages, with accurate `lastmod`. It leaves out players
+  with fewer than five games in the last year and no recent line.
 - Full metadata: per-page title/description/canonical, OpenGraph + Twitter cards, dynamic
   per-player OG images.
 - Structured data (JSON-LD): Organization + WebSite site-wide; per-player Person +
@@ -109,7 +111,8 @@ lawyer-review-first (§7).
 - *Alternative if you can't touch DNS:* add a **URL-prefix** property `https://fantasyfire.app`
   and use the **HTML-tag** method — that's a one-line **[Dev]** change
   (`verification: { google: … }` in `layout.tsx` metadata).
-- **Submit the sitemap:** Sitemaps → enter `sitemap.xml`.
+- **Submit the sitemap:** Sitemaps → enter `sitemap.xml`. It lists the per-league files, and
+  Search Console shows how many pages of each are indexed.
 - **URL Inspection** → "Request indexing" for `/`, `/nba`, `/mlb`, `/nfl`, `/methodology`, and 1–2
   flagship player pages (don't mass-request; the sitemap handles bulk).
 - Add a backup email as Owner so you never lose access.

@@ -10,6 +10,7 @@ import { JsonLd } from '@/components/JsonLd';
 import { getLeaders, getDataFreshness } from '@/lib/server/players';
 import { sportMeshLinks, DEFAULT_LEADERS_STAT } from '@/lib/relatedLinks';
 import { breadcrumbList, datasetNode, graph } from '@/lib/jsonLd';
+import { LEADER_STATS } from '@/lib/leaderStats';
 import { currentSeason } from '@/lib/season';
 import { num1 } from '@/lib/format';
 import { STAT_DEFS, type StatKey } from '@/lib/stats';
@@ -18,19 +19,6 @@ import type { LeaderRow } from '@/lib/types';
 
 export const revalidate = 21600; // 6h — the data behind it lands once a night
 export const dynamicParams = false;
-
-// Leaders-eligible stats per sport (those with a clean per-game aggregate).
-// Keep in sync with LEADER_STATS in src/app/sitemap.ts.
-const LEADER_STATS: Record<Sport, StatKey[]> = {
-  nba: ['pts', 'reb', 'ast', 'fg3m', 'stl', 'blk', 'pra'],
-  mlb: ['hits', 'tb', 'hr', 'rbi', 'runs', 'sb', 'bb', 'so'],
-  nfl: ['passYds', 'passTds', 'rushYds', 'rushTds', 'rec', 'recYds', 'recTds'],
-  nhl: ['pts', 'goals', 'ast', 'sog', 'nhlHits', 'blocked', 'saves'],
-  wnba: ['pts', 'reb', 'ast', 'fg3m', 'stl', 'blk', 'pra'],
-  mls: ['goals', 'ast', 'shots', 'sot', 'saves'],
-  cfb: ['passYds', 'passTds', 'rushYds', 'rushTds', 'rec', 'recYds', 'recTds'],
-  cbb: ['pts', 'reb', 'ast', 'fg3m', 'stl', 'blk', 'pra'],
-};
 
 export function generateStaticParams() {
   return SPORT_LIST.flatMap((sport) =>

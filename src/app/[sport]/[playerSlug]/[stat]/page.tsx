@@ -1,7 +1,8 @@
 import type { Metadata } from 'next';
 import { notFound, redirect } from 'next/navigation';
-import { getPropStatParams, getPlayerBySlug, getPlayerResearch, getPlayerTopReads } from '@/lib/server/players';
+import { getPlayerBySlug, getPlayerResearch, getPlayerTopReads } from '@/lib/server/players';
 import { getAvailableSources } from '@/lib/server/providedLines';
+import { getPropStatParams } from '@/lib/server/searchPages';
 import { DEFAULT_PROVIDED_SOURCE } from '@/lib/providedSources';
 import { absoluteUrl } from '@/lib/site';
 import { formatIsoDate, pct } from '@/lib/format';
