@@ -186,7 +186,8 @@ src/
 │  ├─ api/v1/[sport]/         versioned JSON API (hitrate, players, slate)
 │  ├─ methodology, about, faq, glossary, how-it-works,
 │  │  privacy, terms, responsible-gaming, contact
-│  └─ sitemap.ts · robots.ts · manifest.ts · opengraph-image.tsx
+│  ├─ sitemap.xml/ (index) · sitemaps/ (one file per league, games, pages)
+│  └─ robots.ts · manifest.ts · opengraph-image.tsx
 ├─ lib/
 │  ├─ db.ts                   Prisma client singleton (pg adapter)
 │  ├─ sports.ts               sport registry (nba | mlb | nfl | nhl | wnba | mls | cfb | cbb)

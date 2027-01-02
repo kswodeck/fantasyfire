@@ -5,8 +5,8 @@
 // engines' own schedule. Google ignores IndexNow — the sitemap covers it.
 //
 // "Changed" = (a) every player who played in the last ~2 days (their page + per-stat
-// pages move) and (b) the daily boards for any in-season sport (they recompute every
-// night). Best-effort: a failed ping never fails the pipeline.
+// pages move), (b) the daily boards for any in-season sport (they recompute every
+// night) and (c) the upcoming games. Best-effort: a failed ping never fails the pipeline.
 //
 //   pnpm indexnow
 import 'dotenv/config';
@@ -14,7 +14,8 @@ import { db } from '../lib/db';
 import { recordIngestRun } from './ingestRun';
 import { SITE, absoluteUrl } from '../lib/site';
 import { SPORT_LIST, type Sport } from '../lib/sports';
-import { sportSections } from '../lib/sportNav';
+import { getSearchGames } from '../lib/server/games';
+import { sectionHref, sportSections } from '../lib/sportNav';
 import { submitIndexNow } from '../lib/indexnow';
 
 /** Sports with a game in this window count as "in season" for the boards. */
@@ -56,8 +57,13 @@ async function main() {
   urls.add(absoluteUrl('/'));
 
   for (const sport of activeSports) {
-    urls.add(absoluteUrl(`/${sport}`));
-    for (const section of sportSections(sport)) urls.add(absoluteUrl(`/${sport}/${section.seg}`));
+    for (const section of sportSections(sport)) urls.add(absoluteUrl(sectionHref(sport, section.seg)));
+  }
+
+  for (const sport of SPORT_LIST) {
+    for (const game of await getSearchGames(sport)) {
+      urls.add(absoluteUrl(`/${sport}/game/${game.externalId}`));
+    }
   }
 
   for (const row of changed) {

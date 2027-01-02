@@ -3,6 +3,7 @@ import Link from '@/components/AppLink';
 import { notFound } from 'next/navigation';
 import { Breadcrumbs } from '@/components/Breadcrumbs';
 import { BoardExplorer } from '@/components/BoardExplorer';
+import { GameLinks } from '@/components/GameLinks';
 import { SportHubTiles } from '@/components/SportHubTiles';
 import { SportSelect } from '@/components/SportSelect';
 import {
@@ -14,6 +15,7 @@ import {
 } from '@/lib/server/players';
 import { BOARD_DEPTH } from '@/lib/server/allSports';
 import { orRetrySoon, tagBoard } from '@/lib/server/boardTag';
+import { getSearchGames } from '@/lib/server/games';
 import { getAvailableSources } from '@/lib/server/providedLines';
 import { shipOneBook } from '@/lib/bookBoard';
 import { DEFAULT_PROVIDED_SOURCE } from '@/lib/providedSources';
@@ -111,7 +113,10 @@ export default async function SportHome({ params }: PageProps) {
     }
   }
   // Injuries are a nice-to-have on the tile — without them it shows the static hint.
-  const injuries: InjuryReportRow[] = await orRetrySoon(getInjuryReport(sport), []);
+  const [injuries, games] = await Promise.all([
+    orRetrySoon<InjuryReportRow[]>(getInjuryReport(sport), []),
+    orRetrySoon(getSearchGames(sport), []),
+  ]);
 
   const board = shipOneBook(boardsBySource, sources, medianRows);
   const hasBoard =
@@ -191,6 +196,8 @@ export default async function SportHome({ params }: PageProps) {
           topTrend={topTrend}
         />
       </section>
+
+      <GameLinks sport={sport} title={`Upcoming ${cfg.name} games`} games={games} />
 
       <p className="mt-4 text-xs leading-relaxed text-muted">
         Descriptive research from public game logs, ranked by a sample-size–adjusted
