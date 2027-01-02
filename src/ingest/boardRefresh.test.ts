@@ -1,5 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+const sleep = vi.fn();
+vi.mock('node:timers/promises', () => ({ setTimeout: sleep }));
 vi.mock('../lib/site', () => ({ SITE: { url: 'https://site.test' } }));
 
 const { boardPaths, refreshBoards } = await import('./boardRefresh');
@@ -14,6 +16,7 @@ beforeEach(() => {
   fetchMock.mockReset().mockImplementation(async () => new Response('ok'));
   log.mockReset().mockImplementation(() => {});
   warn.mockReset().mockImplementation(() => {});
+  sleep.mockReset();
 });
 
 afterEach(() => {
@@ -40,6 +43,15 @@ describe('refreshBoards', () => {
     const [, init] = fetchMock.mock.calls[0];
     expect(JSON.parse(init.body)).toEqual({ boards: ['nba'] });
     expect(init.headers['x-revalidate-secret']).toBe('s3cret');
+  });
+
+  it('gives the site a moment to mark them before opening any', async () => {
+    sleep.mockImplementation(async () => {
+      expect(requested()).toEqual(['https://site.test/api/revalidate']);
+    });
+    await refreshBoards(['nba'], 'test');
+    expect(sleep).toHaveBeenCalledOnce();
+    expect(log).toHaveBeenCalledWith(expect.stringContaining('/nba 200'));
   });
 
   it('asks nothing when no board changed', async () => {

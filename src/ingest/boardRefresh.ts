@@ -3,12 +3,17 @@
 // Tell the site a sport's boards are out of date, then open them so the next visitor
 // already gets the new version. Best-effort: a failure here never fails an ingest, since
 // every board also rebuilds on its own timer (see lib/server/boardTag.ts).
+import { setTimeout as sleep } from 'node:timers/promises';
 import { submitBoardRevalidate } from '../lib/revalidate';
 import { SITE } from '../lib/site';
 import type { Sport } from '../lib/sports';
 
 /** A rebuild scores every player with a line, so allow well past a normal page load. */
 const OPEN_TIMEOUT_MS = 30_000;
+
+/** Marking a page stale takes a moment to reach the CDN. Opened sooner, a page is served
+ *  from cache as if nothing had changed, and is left for a visitor to rebuild. */
+const SETTLE_MS = 2_000;
 
 /** The boards that show any of these sports. Game pages are left to their visitors. */
 export function boardPaths(sports: readonly Sport[]): string[] {
@@ -27,6 +32,7 @@ export async function refreshBoards(sports: readonly Sport[], job: string): Prom
       console.warn(`[${job}] board refresh not accepted (HTTP ${result.status}).`);
       return;
     }
+    await sleep(SETTLE_MS);
     const opened: string[] = [];
     for (const path of boardPaths(sports)) opened.push(await openPage(path));
     console.log(`[${job}] refreshed boards: ${opened.join(', ')}.`);
